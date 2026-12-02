@@ -591,13 +591,25 @@ class Bridge:
             random.shuffle(tail)
             self.items[self.index + 1:] = tail
         elif op == "queue.add":
-            ids = args.get("trackIds")
-            if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
-                raise Error("bad-args")
-            if len(self.items) + len(ids) > MAX_QUEUE:
-                raise Error("queue-too-large")
-            at = self.index + 1 if boolean(args.get("next", False)) else len(self.items)
-            tracks = [await self.api.song(text(i)) for i in ids]
+            play_next = boolean(args.get("next", False))
+            remaining = MAX_QUEUE - len(self.items)
+            if "playlistId" in args:
+                ident = text(args["playlistId"])
+                if "trackIds" in args or not ident.startswith(("album:", "playlist:")):
+                    raise Error("bad-args")
+                tracks = await self.api.playlist_tracks(ident)
+                if not tracks:
+                    raise Error("not-found")
+                if len(tracks) > remaining:
+                    raise Error("queue-too-large")
+            else:
+                ids = args.get("trackIds")
+                if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
+                    raise Error("bad-args")
+                if len(ids) > remaining:
+                    raise Error("queue-too-large")
+                tracks = [await self.api.song(text(i)) for i in ids]
+            at = self.index + 1 if play_next else len(self.items)
             self.items[at:at] = tracks
         elif op == "queue.move":
             source = number(args.get("from"), 0, len(self.items) - 1, True)

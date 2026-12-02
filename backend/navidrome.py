@@ -193,7 +193,8 @@ class Client:
             return result
         if kind == "albums" and key in ("newest", "recent", "random", "alphabeticalByName"):
             rows = (await self.request("getAlbumList2", type=key, size=100, offset=offset)).get("albumList2", {}).get("album", [])
-            return {"kind": "collection", "title": "Albums", "sections": [{"items": await self.items(rows, "album", art=False)}],
+            return {"kind": "collection", "title": "Recently Added" if key == "newest" else "Albums",
+                    "sections": [{"items": await self.items(rows, "album", art=False)}],
                     "continuation": str(offset + 100) if len(rows) == 100 else ""}
         raise Error("not-found")
 
@@ -209,9 +210,11 @@ class Client:
         if section == "songs":
             rows = (await self.request("getStarred2")).get("starred2", {}).get("song", [])
             return {"tracks": await self.items(rows, art=False)}
-        if section == "albums":
-            result = await self.browse("albums:alphabeticalByName")
-            result["sections"][0].update(title="Albums", more={"browseId": "albums:alphabeticalByName"})
+        if section in ("albums", "newest"):
+            ident = "albums:newest" if section == "newest" else "albums:alphabeticalByName"
+            result = await self.browse(ident)
+            if section == "albums" or result["continuation"]:
+                result["sections"][0].update(title=result["title"], more={"browseId": ident})
             return result
         if section == "artists":
             groups = (await self.request("getArtists")).get("artists", {}).get("index", [])

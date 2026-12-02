@@ -508,8 +508,11 @@ Item {
   }
 
   function enqueue(item, next, cb) {
-    if (!item || !item.trackId) { if (cb) cb({ ok: false, error: "not-found" }); return }
-    root.request("queue.add", { trackIds: [item.trackId], next: !!next }, cb)
+    if (!item || !(item.trackId || item.playlistId)) { if (cb) cb({ ok: false, error: "not-found" }); return }
+    var args = { next: !!next }
+    if (item.trackId) args.trackIds = [item.trackId]
+    else args.playlistId = item.playlistId
+    root.request("queue.add", args, cb)
   }
 
   // ------------------------------------------------------------------ engine and window

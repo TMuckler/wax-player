@@ -107,13 +107,15 @@ Panel {
   function itemActions(row) {
     var it = row && row.item
     if (!it) return []
-    if (it.trackId) return [
-      { name: "next", icon: Icons.playNext, tip: "Play next (e)" },
-      { name: "queue", icon: Icons.plus, tip: "Add to queue (a)" },
-      { name: "radio", icon: Icons.radio, tip: "Start mix (R)" }
-    ]
+    if (it.trackId || it.playlistId) {
+      var queueActions = [
+        { name: "next", icon: Icons.playNext, tip: "Play next (e)" },
+        { name: "queue", icon: Icons.plus, tip: "Add to queue (a)" }
+      ]
+      if (it.trackId) return queueActions.concat([{ name: "radio", icon: Icons.radio, tip: "Start mix (R)" }])
+      return [{ name: "play", icon: Icons.play, tip: "Play" }].concat(queueActions)
+    }
     if (it.kind === "artist") return [{ name: "play", icon: Icons.shuffle, tip: "Shuffle this artist" }]
-    if (it.playlistId) return [{ name: "play", icon: Icons.play, tip: "Play" }]
     return []
   }
 

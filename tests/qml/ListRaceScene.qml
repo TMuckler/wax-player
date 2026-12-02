@@ -41,6 +41,14 @@ ShellRoot {
         compare(search.result, null, "old pagination survived a query change")
       }
       function test_library() {
+        library.setSection("playlists")
+        library.cycleSection(-1)
+        compare(library.section, "newest")
+        service.callbacks.pop()({ ok: true, data: { sections: [{ items: [{ title: "First import" }] }] } })
+        compare(library.current.item.title, "First import")
+        library.shown()
+        service.callbacks.pop()({ ok: true, data: { sections: [{ items: [{ title: "Latest import" }] }] } })
+        compare(library.current.item.title, "Latest import")
         library.section = "songs"
         library.load()
         var stale = service.callbacks.pop()

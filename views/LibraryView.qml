@@ -3,7 +3,7 @@ import qs.Ui
 import qs.Commons
 import "../lib/Model.js" as Model
 
-// Your library: playlists, liked songs, albums, artists. Needs sign-in.
+// Library sections share the same list and row actions.
 Item {
   id: view
 
@@ -15,7 +15,8 @@ Item {
 
   readonly property var sections: [
     { key: "playlists", label: "Playlists" }, { key: "songs", label: "Liked songs" },
-    { key: "albums", label: "Albums" }, { key: "artists", label: "Artists" }
+    { key: "albums", label: "Albums" }, { key: "artists", label: "Artists" },
+    { key: "newest", label: "Recently Added" }
   ]
   property string section: "playlists"
   property var cache: ({})
@@ -30,7 +31,11 @@ Item {
   readonly property var current: cursor >= 0 && cursor < rows.length ? rows[cursor] : null
   readonly property var hints: signedIn ? [["↵", "play or open"], ["[ ]", "section"], ["e", "play next"]] : [["↵", "sign in"]]
 
-  function shown() { if (signedIn && !cache[section]) load() }
+  function shown() {
+    if (!signedIn) return
+    if (section === "newest") refresh()
+    else if (!cache[section]) load()
+  }
   function move(dy) { list.cursor = Model.moveCursor(rows, list.cursor, dy) }
 
   function load() {
@@ -54,7 +59,13 @@ Item {
     })
   }
 
-  function setSection(key) { view.section = key; view.busy = false; view.error = ""; list.cursor = Model.firstRow(view.rows); if (!cache[key]) load() }
+  function setSection(key) {
+    view.section = key
+    view.busy = false
+    view.error = ""
+    list.cursor = Model.firstRow(view.rows)
+    shown()
+  }
   function cycleSection(d) {
     var i = 0
     for (var k = 0; k < sections.length; k++) if (sections[k].key === view.section) i = k
@@ -80,8 +91,9 @@ Item {
     function onLibraryChanged() { view.invalidate() }
   }
 
-  Row {
+  Flow {
     id: chips
+    width: parent.width
     spacing: Style.space(4)
     visible: view.signedIn
     Repeater {

@@ -171,6 +171,15 @@ class NavidromeTests(unittest.IsolatedAsyncioTestCase):
         self.server.old_lyrics = True
         self.assertEqual((await self.client.lyrics(SONG))["text"], "Plain lyrics")
 
+    async def test_recently_added_album_can_be_opened(self):
+        page = await self.client.library("newest")
+        endpoint, query = self.server.calls[0]
+        self.assertEqual((endpoint, query["type"]), ("getAlbumList2", ["newest"]))
+        album = page["sections"][0]["items"][0]
+        self.assertEqual(album["playlistId"], album["browseId"])
+        tracks = (await self.client.browse(album["browseId"]))["tracks"]
+        self.assertEqual([t["trackId"] for t in tracks], [SONG, SONG2])
+
     def test_reject_invalid_urls(self):
         for url in ("file:///tmp/music", "https://user:pass@example.com", "https://example.com?token=secret", "not a url"):
             with self.subTest(url=url), self.assertRaises(Error): base_url(url)
@@ -188,6 +197,7 @@ class TransportPolicyTests(unittest.TestCase):
 
     def test_remote_http_is_rejected_for_new_and_saved_credentials(self):
         for host in ("example.com", "192.168.1.2", "10.0.0.2", "172.16.0.2", "169.254.1.2",
+                     "100.64.1.2", "music.example.ts.net",
                      "0.0.0.0", "[::]", "[2001:db8::1]", "localhost", "localhost.",
                      "127.0.0.1.example.com", "127.1", "2130706433", "0x7f000001",
                      "%31%32%37.0.0.1", "[::ffff:127.0.0.1]", "[::1%25eth0]"):
@@ -279,6 +289,21 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.dispatch("like", {"trackId": SONG, "status": "INDIFFERENT"})
         self.assertEqual(self.bridge.current["like"], "INDIFFERENT")
         self.assertTrue(any(ep == "unstar" for ep, _ in self.server.calls))
+
+    async def test_queue_recent_album_preserves_playback_and_track_order(self):
+        await self.bridge.dispatch("play", {"playlistId": "album:al1"})
+        page = await self.bridge.dispatch("library", {"section": "newest"})
+        album = page["sections"][0]["items"][0]["playlistId"]
+        for play_next in (False, True):
+            await self.bridge.dispatch("queue.add", {"playlistId": album, "next": play_next})
+        self.assertEqual([t["trackId"] for t in self.bridge.items],
+                         [SONG, SONG, SONG2, SONG2, SONG, SONG2])
+        self.assertEqual(self.bridge.index, 0)
+        self.assertTrue(self.bridge.playing)
+        with patch("backend.bridge.MAX_QUEUE", len(self.bridge.items) + 1):
+            with self.assertRaisesRegex(Error, "queue-too-large"):
+                await self.bridge.dispatch("queue.add", {"playlistId": album})
+        self.assertEqual(len(self.bridge.items), 6)
 
     async def test_eof_advances_and_repeat_one_reloads(self):
         self.server.audio = wav_data(0.4)

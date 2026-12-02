@@ -59,6 +59,9 @@ The original Solfa license and attribution are retained. See
 
 - Search songs, albums, artists, and playlists; filtered results paginate.
 - Browse albums, artists, playlists, starred songs, and home shelves.
+- Open **Library → Recently Added** to see Navidrome’s newest albums first.
+  Press `a` to append the selected album, `e` to play it next, or Enter to
+  open it and queue individual songs. Reopening the section refreshes it.
 - Play albums/playlists, enqueue songs, move/remove entries, shuffle, repeat,
   seek, mute, and adjust volume.
 - Favorites map to Navidrome stars.
@@ -154,6 +157,7 @@ Use the final URL: the API client rejects redirects. HTTPS is required
 for network servers, including servers on your LAN. HTTP is allowed only
 for numeric loopback addresses, such as `http://127.0.0.1:4533` or
 `http://[::1]:4533`, for a server on this machine or a local tunnel.
+Wax also requires HTTPS for a remote Tailscale IP or hostname.
 Hostnames (including `localhost`) require HTTPS; use a numeric loopback
 address for local HTTP. Previously saved remote HTTP connections are blocked;
 reconnect using your server's HTTPS URL. Proxies must let

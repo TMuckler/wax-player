@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 2.3.0 — Recently Added
 
+- Browse recently added albums in Library. Reopening Recently Added refreshes the list from Navidrome.
+- Queue a whole album or playlist with Add to queue or Play next.
 - Require HTTPS for network servers; allow HTTP only for numeric loopback addresses.
 - Block saved remote HTTP connections before sending credentials or restoring playback.
 - Enable certificate verification in mpv for HTTPS audio streams.
