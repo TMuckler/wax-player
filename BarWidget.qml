@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "lib/Model.js" as Model
 import "lib/Icons.js" as Icons
 import "views" as Views
@@ -28,15 +29,16 @@ BarWidget {
   Component.onCompleted: pushSettings()
 
   // ---- the shape Bar.findPanelWidget expects (shell summon/hide/toggle)
-  readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
-  readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
-  function open() { if (panelLoader.item) panelLoader.item.open() }
-  function close() { if (panelLoader.item) panelLoader.item.close() }
-  function toggle() { if (panelLoader.item) panelLoader.item.toggle() }
-  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
+  readonly property var loadedPanel: panelLoader.item
+  readonly property bool opened: root.loadedPanel ? root.loadedPanel.opened === true : false
+  readonly property bool popoutSwitchClosing: root.loadedPanel ? root.loadedPanel.popoutSwitchClosing === true : false
+  function open() { if (root.loadedPanel) root.loadedPanel.open() }
+  function close() { if (root.loadedPanel) root.loadedPanel.close() }
+  function toggle() { if (root.loadedPanel) root.loadedPanel.toggle() }
+  function closeForPopoutSwitch() { if (root.loadedPanel) root.loadedPanel.closeForPopoutSwitch() }
 
   function injectPanel() {
-    var p = panelLoader.item
+    var p = root.loadedPanel
     if (!p) return
     p.bar = root.bar
     p.settings = root.settings
@@ -63,7 +65,7 @@ BarWidget {
   readonly property bool signingIn: svc ? svc.signingIn : false
   readonly property bool showTitle: root.setting("showTitle", true) && (hasTrack || closed || signingIn) && !vertical
   readonly property real maxLabelWidth: Number(root.setting("maxLabelWidth", 160)) || 160
-  readonly property color fg: bar ? bar.barForeground : Color.foreground
+  readonly property color fg: bar ? bar.barForeground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
   // The bar is shared: the title only. Artist, album and time are in the tooltip.
   readonly property string label: signingIn ? "Signing in…" : svc && hasTrack ? svc.title : closed ? "Wax" : ""
@@ -85,7 +87,7 @@ BarWidget {
       barSize: root.barSize
       hasTrack: root.hasTrack
       progress: root.svc ? root.svc.progress : 0
-      ringColor: root.playing ? Color.accent : Util.alpha(root.fg, 0.45)
+      ringColor: root.playing ? Commons.Color.accent : Util.alpha(root.fg, 0.45)
       trackColor: Util.alpha(root.fg, 0.15)
       source: root.svc ? root.svc.thumb : ""
       foreground: root.fg

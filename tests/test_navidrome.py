@@ -251,6 +251,21 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
                 runner.cancel()
                 await asyncio.gather(runner, return_exceptions=True)
 
+    async def test_loopback_api_art_and_stream_bypass_proxy(self):
+        proxy = Server()
+        proxy_url = proxy.url.removesuffix("/music")
+        env = {key: proxy_url for key in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")}
+        env.update(no_proxy="", NO_PROXY="")
+        try:
+            with patch.dict(os.environ, env):
+                await self.bridge.dispatch("engine.restart", {})
+                await self.bridge.dispatch("play", {"trackId": SONG})
+            self.assertFalse(proxy.calls)
+            endpoints = {ep for ep, _ in self.server.calls}
+            self.assertTrue({"getSong", "getCoverArt", "stream"} <= endpoints)
+        finally:
+            await asyncio.to_thread(proxy.close)
+
     async def test_playback_verifies_tls_certificates(self):
         self.assertTrue(await self.bridge.player.command("get_property", "tls-verify"))
 

@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 
 // Wax is off (the engine closed on purpose, or after it kept crashing):
 // nothing below would work, so under the header ("Wax is off") the panel
@@ -10,7 +11,7 @@ Column {
 
   property var svc: null
   property QtObject bar: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
 
   spacing: Style.space(10)
@@ -20,7 +21,7 @@ Column {
     anchors.horizontalCenter: parent.horizontalCenter
     text: "Turn on"
     fontFamily: card.family
-    foreground: Color.accent
+    foreground: Commons.Color.accent
     bordered: true
     onClicked: if (card.svc) card.svc.startEngine()
   }

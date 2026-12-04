@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.1 — Local connections and queue imports
+
+- Connect directly to loopback HTTP servers for API requests, artwork, and playback, even when a proxy is configured.
+- Keep playback controls responsive during album and playlist imports. Discard pending imports when their request expires or the client disconnects.
+- Use Omarchy’s theme colors on Qt 6.12.
+
 ## 2.3.0 — Recently Added
 
 - Browse recently added albums in Library. Reopening Recently Added refreshes the list from Navidrome.

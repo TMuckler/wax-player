@@ -76,6 +76,9 @@ class Bridge:
         self.ui_last = time.monotonic()
         self.lock = asyncio.Lock()
         self.library_lock = asyncio.Lock()
+        self.import_lock = asyncio.Lock()
+        self.engine_generation = 0
+        self.play_intent = 0
         self.done = asyncio.Event()
         self.tasks = set()
         self.mpris = None
@@ -257,7 +260,7 @@ class Bridge:
             await self.api.request("ping")
             self.account["signedIn"] = True
             volume, muted = self.start_volume if self.start_volume is not None else self.volume, self.muted
-            await self.player.start()
+            await self.player.start(direct_http=self.api.direct_http)
             self.status = "ready"
             await self.player.command("set_property", "volume", volume)
             await self.player.command("set_property", "mute", muted)
@@ -280,6 +283,7 @@ class Bridge:
             self.emit("engine", self.engine())
 
     async def stop(self):
+        self.engine_generation += 1
         self.resume_playing = self.playing
         self.save()
         self.epoch += 1
@@ -291,7 +295,15 @@ class Bridge:
         self.emit("engine", self.engine())
         self.publish()
 
-    async def load(self, index, paused=False, position=0):
+    async def ensure_cover(self, api, track):
+        thumb = track.get("thumb", "")
+        if thumb and not thumb.startswith("file:"):
+            return
+        if thumb and Path(urllib.parse.unquote(urllib.parse.urlsplit(thumb).path)).is_file():
+            return
+        track["thumb"] = await api.cover(track.get("coverId"))
+
+    async def load(self, index, paused=False, position=0, *, cover_checked=False):
         index = number(index, 0, len(self.items) - 1, True)
         if self.status != "ready":
             raise Error("engine-stopped")
@@ -306,9 +318,8 @@ class Bridge:
         self.listen_at = time.monotonic()
         self.buffering = False
         try:
-            thumb = self.current.get("thumb", "")
-            if not thumb or (thumb.startswith("file:") and not Path(urllib.parse.unquote(urllib.parse.urlsplit(thumb).path)).is_file()):
-                self.current["thumb"] = await self.api.cover(self.current.get("coverId"))
+            if not cover_checked:
+                await self.ensure_cover(self.api, self.current)
             await self.player.command("set_property", "pause", paused)
             # Per-file start option avoids racing a seek against file-loaded.
             await self.player.load(self.api.url("stream", id=self.current["trackId"]), position)
@@ -368,7 +379,7 @@ class Bridge:
             await self.player.command("set_property", "af", "lavfi=[" + ",".join(filters) + "]" if filters else "")
         return {"applied": True}
 
-    async def dispatch(self, op, args):
+    async def dispatch(self, op, args, *, pending_imports=None):
         if not isinstance(op, str) or not isinstance(args, dict):
             raise Error("bad-args")
         if op == "app.quit":
@@ -413,11 +424,90 @@ class Bridge:
             if op == "lyrics":
                 return await api.lyrics(text(args.get("trackId")))
             return {"suggestions": []}
+        if op in ("play", "radio", "transport", "queue.jump"):
+            self.play_intent += 1
+        if op in ("play", "queue.add"):
+            return await self.import_tracks(op, args, pending_imports)
         if op in ("like", "playlist.create", "playlist.add"):
             async with self.library_lock:
                 return await self.library_mutate(op, args)
         async with self.lock:
             return await self.mutate(op, args)
+
+    def ready_api(self):
+        if not self.api or not self.account["signedIn"]:
+            raise Error("signin-required")
+        if self.status != "ready":
+            raise Error("engine-stopped")
+        return self.api
+
+    async def fetch_import(self, api, op, args):
+        if op == "play":
+            if args.get("playlistId"):
+                tracks = await api.playlist_tracks(text(args["playlistId"]))
+            else:
+                tracks = [await api.song(text(args.get("trackId")))]
+        elif "playlistId" in args:
+            collection = text(args["playlistId"])
+            if "trackIds" in args or not collection.startswith(("album:", "playlist:")):
+                raise Error("bad-args")
+            tracks = await api.playlist_tracks(collection)
+        else:
+            ids = args.get("trackIds")
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
+                raise Error("bad-args")
+            tracks = [await api.song(text(i)) for i in ids]
+        if not tracks:
+            raise Error("not-found")
+        if len(tracks) > MAX_QUEUE:
+            raise Error("queue-too-large")
+        return tracks
+
+    async def import_tracks(self, op, args, pending_imports):
+        api = self.ready_api()
+        generation = self.engine_generation
+        intent = self.play_intent
+        play = op == "play"
+        play_next = not play and boolean(args.get("next", False))
+        deadline = args.get("deadlineMs")
+        if deadline is not None:
+            deadline = number(deadline, 0, 2**53 - 1) / 1000
+        try:
+            async with asyncio.timeout(None if deadline is None else deadline - time.time()) as timer, self.import_lock:
+                tracks = await self.fetch_import(api, op, args)
+                if play:
+                    if boolean(args.get("shuffle", False)):
+                        random.shuffle(tracks)
+                    ident = args.get("trackId")
+                    index = next((i for i, item in enumerate(tracks) if item["trackId"] == ident), 0)
+                    await self.ensure_cover(api, tracks[index])
+
+                async with self.lock:
+                    if deadline is not None and time.time() >= deadline:
+                        raise Error("timeout")
+                    if api is not self.api:
+                        raise Error("account-changed")
+                    if generation != self.engine_generation or self.done.is_set():
+                        raise Error("engine-stopped")
+                    self.ready_api()
+                    if play:
+                        if intent != self.play_intent:
+                            raise Error("superseded")
+                        # Finish the mpv load once the new queue has been committed.
+                        timer.reschedule(None)
+                        if pending_imports is not None:
+                            pending_imports.discard(asyncio.current_task())
+                        self.items = tracks
+                        await self.load(index, cover_checked=True)
+                    else:
+                        if len(self.items) + len(tracks) > MAX_QUEUE:
+                            raise Error("queue-too-large")
+                        at = self.index + 1 if play_next else len(self.items)
+                        self.items[at:at] = tracks
+                        self.changed_queue()
+                    return {"done": True}
+        except TimeoutError:
+            raise Error("timeout") from None
 
     async def library_mutate(self, op, args):
         api = self.api
@@ -505,29 +595,7 @@ class Bridge:
             for p in self.cache.glob("*/*.img"):
                 p.unlink(missing_ok=True)
             return {"done": True}
-        if not self.api or not self.account["signedIn"]:
-            raise Error("signin-required")
-        if self.status != "ready":
-            raise Error("engine-stopped")
-        if op == "play":
-            ident = args.get("trackId")
-            collection = args.get("playlistId")
-            if collection:
-                items = await self.api.playlist_tracks(text(collection))
-            elif ident:
-                items = [await self.api.song(text(ident))]
-            else:
-                raise Error("bad-args")
-            if not items:
-                raise Error("not-found")
-            if len(items) > MAX_QUEUE:
-                raise Error("queue-too-large")
-            if boolean(args.get("shuffle", False)):
-                random.shuffle(items)
-            index = next((i for i, item in enumerate(items) if item["trackId"] == ident), 0)
-            self.items = items
-            await self.load(index)
-            return {"done": True}
+        self.ready_api()
         if op == "radio":
             ident = text(args.get("trackId"))
             seed = await self.api.song(ident)
@@ -590,27 +658,6 @@ class Bridge:
             tail = self.items[self.index + 1:]
             random.shuffle(tail)
             self.items[self.index + 1:] = tail
-        elif op == "queue.add":
-            play_next = boolean(args.get("next", False))
-            remaining = MAX_QUEUE - len(self.items)
-            if "playlistId" in args:
-                ident = text(args["playlistId"])
-                if "trackIds" in args or not ident.startswith(("album:", "playlist:")):
-                    raise Error("bad-args")
-                tracks = await self.api.playlist_tracks(ident)
-                if not tracks:
-                    raise Error("not-found")
-                if len(tracks) > remaining:
-                    raise Error("queue-too-large")
-            else:
-                ids = args.get("trackIds")
-                if not isinstance(ids, list) or not 1 <= len(ids) <= 50:
-                    raise Error("bad-args")
-                if len(ids) > remaining:
-                    raise Error("queue-too-large")
-                tracks = [await self.api.song(text(i)) for i in ids]
-            at = self.index + 1 if play_next else len(self.items)
-            self.items[at:at] = tracks
         elif op == "queue.move":
             source = number(args.get("from"), 0, len(self.items) - 1, True)
             target = number(args.get("to"), 0, len(self.items) - 1, True)
@@ -642,6 +689,7 @@ class Bridge:
         for name, data in (("engine", self.engine()), ("account", self.account), ("player", self.snapshot())):
             self.write(writer, {"event": name, "data": data})
         requests = set()
+        imports = set()
         async def handle(req):
             ident = req.get("id") if isinstance(req, dict) else None
             try:
@@ -652,6 +700,8 @@ class Bridge:
                 if req.get("op") == "ui.attach":
                     self.ui.add(writer)
                     result = {"attached": True}
+                elif req.get("op") in ("queue.add", "play"):
+                    result = await self.dispatch(req["op"], req.get("args", {}), pending_imports=imports)
                 else:
                     result = await self.dispatch(req.get("op"), req.get("args", {}))
                 self.write(writer, {"id": ident, "ok": True, "data": result})
@@ -672,11 +722,16 @@ class Bridge:
                     self.write(writer, {"id": None, "ok": False, "error": "bad-json"})
                     continue
                 task = self.spawn(handle(req))
+                if isinstance(req, dict) and req.get("op") in ("queue.add", "play"):
+                    imports.add(task)
+                    task.add_done_callback(imports.discard)
                 requests.add(task)
                 task.add_done_callback(requests.discard)
         except (OSError, ValueError):
             pass
         finally:
+            for task in imports:
+                task.cancel()
             # Buffered requests may attach the UI after EOF was already read.
             # Finish them before removing the connection from the lease set.
             try:

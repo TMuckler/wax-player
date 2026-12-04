@@ -2,6 +2,7 @@ import QtQuick
 import QtTest
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "views" as Views
 import "lib/Model.js" as Model
@@ -58,13 +59,13 @@ ShellRoot {
     implicitWidth: 600
     implicitHeight: 560
     visible: true
-    color: Color.popups.background
+    color: Commons.Color.popups.background
 
     Item {
       id: stage
       anchors.fill: parent
 
-      Rectangle { anchors.fill: parent; color: Color.popups.background }
+      Rectangle { anchors.fill: parent; color: Commons.Color.popups.background }
 
       Column {
         id: body
@@ -87,7 +88,7 @@ ShellRoot {
             delegate: Views.HitButton {
               required property var modelData
               text: modelData.label
-              foreground: Color.foreground
+              foreground: Commons.Color.foreground
               selected: modelData.key === "queue"
               onClicked: fakeSvc.calls.push("tab:" + modelData.key)
             }

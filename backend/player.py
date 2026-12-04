@@ -20,17 +20,21 @@ class Player:
         self.closing = False
         self.loading = None
 
-    async def start(self):
+    async def start(self, *, direct_http=False):
         if self.process and self.process.returncode is None:
             return
         self.closing = False
+        # mpv/FFmpeg fetch the stream independently of the API client.
+        env = None
+        if direct_http:
+            env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
         parent, child = socket.socketpair()
         try:
             self.process = await asyncio.create_subprocess_exec(
                 self.executable, "--no-config", "--no-terminal", "--idle=yes", "--vid=no", "--audio-display=no",
                 "--input-default-bindings=no", "--input-vo-keyboard=no", "--ytdl=no", "--network-timeout=15", "--tls-verify=yes",
                 "--input-ipc-client=fd://" + str(child.fileno()), *self.extra_args,
-                pass_fds=(child.fileno(),), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                env=env, pass_fds=(child.fileno(),), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         except OSError:
             parent.close()
             raise Error("mpv-missing") from None

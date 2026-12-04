@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "lib/Model.js" as Model
 import "lib/Icons.js" as Icons
 import "views" as Views
@@ -17,7 +18,7 @@ Panel {
   property var hostWidget: null
   property var svc: null
 
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
 
   readonly property var tabs: [
@@ -410,7 +411,7 @@ Panel {
           anchors.fill: parent
           visible: root.allKeys
           clip: true
-          color: Color.popups.background
+          color: Commons.Color.popups.background
           radius: Style.spacing.labelGap
           Flow {
             anchors.fill: parent
@@ -438,7 +439,7 @@ Panel {
           text: root.flash
           textFormat: Text.PlainText
           elide: Text.ElideRight
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: root.family
           font.pixelSize: Style.font.caption
         }

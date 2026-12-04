@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // A key and what it does, for the hint line.
 Row {
@@ -8,7 +9,7 @@ Row {
   property string keys: ""
   property string label: ""
   property QtObject bar: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
 
   spacing: Style.space(5)

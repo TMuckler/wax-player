@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 import "../lib/Icons.js" as Icons
 
@@ -12,7 +13,7 @@ Item {
   property var svc: null
   property QtObject bar: null
   property var panel: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
 
   property var page: null        // { id, params, title }
@@ -81,9 +82,9 @@ Item {
   function playAll(shuffle) {
     if (!view.info) return
     if (view.info.kind === "artist") {
-      var s = shuffle ? view.info.shuffle : view.info.radio
+      const s = shuffle ? view.info.shuffle : view.info.radio
       if (!s) return
-      var a = { playlistId: s.playlistId, shuffle: shuffle }
+      const a = { playlistId: s.playlistId, shuffle: shuffle }
       if (s.trackId) a.trackId = s.trackId
       if (s.params) a.params = s.params
       svc.request("play", a)

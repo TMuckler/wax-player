@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 
 // Lyrics for the song that plays. Timed lines follow the music; plain
@@ -10,7 +11,7 @@ Item {
   property var svc: null
   property QtObject bar: null
   property var panel: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
 
   // On screen: the panel is open on this view (see QueueView).
@@ -101,7 +102,7 @@ Item {
       text: modelData.text === "" ? " " : modelData.text
       textFormat: Text.PlainText
       wrapMode: Text.WordWrap
-      color: index === view.line ? Color.accent : Util.alpha(view.fg, index < view.line ? 0.4 : 0.7)
+      color: index === view.line ? Commons.Color.accent : Util.alpha(view.fg, index < view.line ? 0.4 : 0.7)
       font.family: view.family
       font.pixelSize: index === view.line ? Style.font.title : Style.font.body
       font.bold: index === view.line

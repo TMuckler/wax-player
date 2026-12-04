@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 
 // Connection credentials travel only over the private bridge socket.
@@ -8,9 +9,9 @@ Column {
   id: card
   property var svc: null
   property QtObject bar: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
-  readonly property bool inputFocused: server.activeFocus || username.activeFocus || password.activeFocus
+  readonly property bool inputFocused: server.activeFocus || username.activeFocus || passwordInput.activeFocus
   property bool busy: false
   property string error: ""
   spacing: Style.space(10)
@@ -19,11 +20,11 @@ Column {
     if (!svc) return
     server.text = svc.account.url || ""
     username.text = svc.account.username || ""
-    password.text = ""
+    passwordInput.text = ""
     error = ""
   }
   Component.onCompleted: refresh()
-  onVisibleChanged: { password.text = ""; if (visible) refresh() }
+  onVisibleChanged: { passwordInput.text = ""; if (visible) refresh() }
   Connections {
     target: card.svc
     function onAccountChanged() { if (!card.busy) card.refresh() }
@@ -32,9 +33,9 @@ Column {
     if (!svc || busy) return
     busy = true
     error = ""
-    svc.connectServer(server.text.trim(), username.text.trim(), password.text, function (r) {
+    svc.connectServer(server.text.trim(), username.text.trim(), passwordInput.text, function (r) {
       card.busy = false
-      password.text = ""
+      passwordInput.text = ""
       card.error = r.ok ? "Connected" : Model.errorText(r.error)
     })
   }
@@ -75,10 +76,10 @@ Column {
       radius: Style.spacing.labelGap
     }
     enabled: !card.busy
-    onAccepted: password.forceActiveFocus()
+    onAccepted: passwordInput.forceActiveFocus()
   }
   TextField {
-    id: password
+    id: passwordInput
     objectName: "serverPassword"
     width: parent.width
     placeholderText: card.svc && card.svc.account.url ? "Password (blank keeps saved credentials)" : "Password"
@@ -128,7 +129,7 @@ Column {
     visible: text !== ""
     textFormat: Text.PlainText
     wrapMode: Text.WordWrap
-    color: Color.accent
+    color: Commons.Color.accent
     font.family: card.family
     font.pixelSize: Style.font.caption
   }

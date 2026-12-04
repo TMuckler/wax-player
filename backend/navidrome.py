@@ -74,6 +74,7 @@ class Client:
     def __init__(self, config, cache):
         self.config = dict(config)
         self.config["url"] = base_url(config["url"])
+        self.direct_http = urllib.parse.urlsplit(self.config["url"]).scheme == "http"
         for key in ("username", "salt", "token"):
             text(config[key])
         self.cache = Path(cache) / hashlib.sha256((config["url"] + "\0" + config["username"]).encode()).hexdigest()[:20]
@@ -89,7 +90,10 @@ class Client:
     def _get(self, endpoint, params, binary):
         try:
             req = urllib.request.Request(self.url(endpoint, **params), headers={"User-Agent": "Wax-Player/2"})
-            with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as r:
+            handlers = [NoRedirect]
+            if self.direct_http:
+                handlers.append(urllib.request.ProxyHandler({}))
+            with urllib.request.build_opener(*handlers).open(req, timeout=15) as r:
                 data = r.read((8 if binary else 32) * 1024 * 1024 + 1)
                 if len(data) > (8 if binary else 32) * 1024 * 1024:
                     raise Error("response-too-large")
@@ -131,11 +135,10 @@ class Client:
             except Error:
                 return ""
         if key not in self.art_tasks:
-            self.art_tasks[key] = asyncio.create_task(fetch())
-        try:
-            return await self.art_tasks[key]
-        finally:
-            self.art_tasks.pop(key, None)
+            task = asyncio.create_task(fetch())
+            self.art_tasks[key] = task
+            task.add_done_callback(lambda _: self.art_tasks.pop(key, None))
+        return await asyncio.shield(self.art_tasks[key])
 
     async def item(self, raw, kind="song", art=True):
         ident = str(raw["id"])

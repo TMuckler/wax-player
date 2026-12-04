@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 import "../lib/Icons.js" as Icons
 
@@ -10,7 +11,7 @@ Column {
 
   property var svc: null
   property QtObject bar: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
   readonly property bool hasTrack: svc ? svc.hasTrack : false
   // Width kept free at the top right (the panel puts Wax's name there).
@@ -88,7 +89,7 @@ Column {
         anchors.verticalCenter: parent.verticalCenter
         visible: root.hasTrack && !root.svc.isAd
         iconText: root.svc && root.svc.like === "LIKE" ? Icons.heart : Icons.heartOutline
-        foreground: root.svc && root.svc.like === "LIKE" ? Color.accent : root.fg
+        foreground: root.svc && root.svc.like === "LIKE" ? Commons.Color.accent : root.fg
         iconSize: Style.font.iconLarge
         fontFamily: root.family
         tooltipText: root.svc && !root.svc.signedIn ? "Sign in to like songs" : (root.svc && root.svc.like === "LIKE" ? "Remove the like (f)" : "Like (f)")
@@ -112,7 +113,7 @@ Column {
       value: root.svc ? (root.svc.isAd ? root.svc.adPosition : root.svc.position) : 0
       step: 1
       enabled: root.svc && root.svc.duration > 0 && !root.svc.isAd
-      fillColor: root.svc && root.svc.isAd ? Color.urgent : Color.accent
+      fillColor: root.svc && root.svc.isAd ? Commons.Color.urgent : Commons.Color.accent
       onReleased: function (v) { if (root.svc) root.svc.seek(v) }
     }
 
@@ -138,15 +139,15 @@ Column {
         width: adBadgeText.implicitWidth + Style.space(20)
         height: adBadgeText.implicitHeight + Style.space(8)
         radius: height / 2
-        color: Util.alpha(Color.urgent, 0.18)
-        border.color: Color.urgent
+        color: Util.alpha(Commons.Color.urgent, 0.18)
+        border.color: Commons.Color.urgent
         border.width: 1
         Text {
           id: adBadgeText
           anchors.centerIn: parent
           text: "THIS IS AN AD" + (root.svc && root.svc.adDuration > 0 ? " · " + Model.fmtTime(root.svc.adLeft) + " left" : "")
           textFormat: Text.PlainText
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: root.family
           font.pixelSize: Style.font.caption
           font.bold: true
@@ -163,10 +164,10 @@ Column {
         width: skipRow.implicitWidth + Style.space(24)
         height: skipRow.implicitHeight + Style.space(12)
         radius: height / 2
-        color: skipMouse.pressed ? Qt.darker(Color.accent, 1.25) : skipMouse.containsMouse ? Qt.lighter(Color.accent, 1.15) : Color.accent
+        color: skipMouse.pressed ? Qt.darker(Commons.Color.accent, 1.25) : skipMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.15) : Commons.Color.accent
         scale: skipMouse.pressed ? 0.94 : 1
         Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        readonly property color ink: (0.299 * Color.accent.r + 0.587 * Color.accent.g + 0.114 * Color.accent.b) > 0.6 ? "#101010" : "#ffffff"
+        readonly property color ink: (0.299 * Commons.Color.accent.r + 0.587 * Commons.Color.accent.g + 0.114 * Commons.Color.accent.b) > 0.6 ? "#101010" : "#ffffff"
         Row {
           id: skipRow
           anchors.centerIn: parent
@@ -276,7 +277,7 @@ Column {
         minSize: controls.slot
         iconText: Icons.repeatIcon(root.svc ? root.svc.repeatMode : "NONE")
         iconSize: controls.glyph
-        foreground: root.svc && root.svc.repeatMode !== "NONE" ? Color.accent : root.fg
+        foreground: root.svc && root.svc.repeatMode !== "NONE" ? Commons.Color.accent : root.fg
         fontFamily: root.family
         tooltipText: Model.repeatLabel(root.svc ? root.svc.repeatMode : "NONE") + " (r)"
         onClicked: if (root.svc) root.svc.cycleRepeat()

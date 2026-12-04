@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,7 +19,7 @@ class FakePlayer:
         self.commands = []
         self.loads = []
 
-    async def start(self): pass
+    async def start(self, *, direct_http=False): pass
     async def stop(self): pass
     async def command(self, *args): self.commands.append(args)
     async def load(self, url, position=0): self.loads.append((url, position))
@@ -137,6 +138,111 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
                 runner.cancel()
                 await asyncio.gather(runner, return_exceptions=True)
+
+    async def test_slow_queue_import_allows_pause_and_stop(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed(ident):
+            entered.set()
+            await release.wait()
+            return [{"trackId": "three"}]
+        self.bridge.api.playlist_tracks = delayed
+        task = asyncio.create_task(self.bridge.dispatch("queue.add", {"playlistId": "album:1"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            for action in ("pause", "stop"):
+                await asyncio.wait_for(self.bridge.dispatch("transport", {"action": action}), 1)
+            self.assertFalse(self.bridge.loaded)
+        finally:
+            release.set()
+            await task
+        self.assertEqual(self.bridge.items[-1]["trackId"], "three")
+        self.assertFalse(self.bridge.playing)
+
+    async def test_play_import_cannot_override_later_pause(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed(cover_id):
+            entered.set()
+            await release.wait()
+            return ""
+        self.bridge.api.cover = delayed
+        self.bridge.api.playlist_tracks = AsyncMock(return_value=[{"trackId": "three"}])
+        task = asyncio.create_task(self.bridge.dispatch("play", {"playlistId": "album:1"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "pause"}), 1)
+        finally:
+            release.set()
+        with self.assertRaisesRegex(Error, "superseded"):
+            await task
+        self.assertEqual(self.bridge.current["trackId"], "one")
+        self.assertFalse(self.bridge.playing)
+
+    async def test_import_cannot_commit_to_a_different_account(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed(ident):
+            entered.set()
+            await release.wait()
+            return [{"trackId": "three"}]
+        self.bridge.api.playlist_tracks = delayed
+        task = asyncio.create_task(self.bridge.dispatch("queue.add", {"playlistId": "album:1"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(self.bridge.dispatch("signout", {}), 1)
+        finally:
+            release.set()
+        with self.assertRaisesRegex(Error, "account-changed"):
+            await task
+        self.assertEqual(self.bridge.items, [])
+        self.assertFalse(self.kwargs["state"].exists())
+
+    async def test_import_deadline_applies_while_waiting_to_commit(self):
+        fetched = asyncio.Event()
+        async def tracks(ident):
+            fetched.set()
+            return [{"trackId": "three"}]
+        self.bridge.api.playlist_tracks = tracks
+        async with self.bridge.lock:
+            args = {"playlistId": "album:1", "deadlineMs": time.time() * 1000 + 100}
+            task = asyncio.create_task(self.bridge.dispatch("queue.add", args))
+            await asyncio.wait_for(fetched.wait(), 1)
+            with self.assertRaisesRegex(Error, "timeout"):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(self.bridge.queue_version, 0)
+        self.assertEqual([track["trackId"] for track in self.bridge.items], ["one", "two"])
+
+    async def test_socket_import_timeout_and_disconnect_leave_queue_untouched(self):
+        before = list(self.bridge.items)
+        for disconnect in (False, True):
+            entered, cancelled = asyncio.Event(), asyncio.Event()
+            async def delayed(ident):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            self.bridge.api.playlist_tracks = delayed
+            reader = asyncio.StreamReader()
+            writer = MagicMock()
+            writer.is_closing.return_value = False
+            writer.transport.get_write_buffer_size.return_value = 0
+            args = {"playlistId": "playlist:1"}
+            if not disconnect:
+                args["deadlineMs"] = int(time.time() * 1000) + 100
+            reader.feed_data((json.dumps({"id": 7, "op": "queue.add", "args": args}) + "\n").encode())
+            task = asyncio.create_task(self.bridge.client(reader, writer))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                if disconnect:
+                    reader.feed_eof()
+                await asyncio.wait_for(cancelled.wait(), 1)
+            finally:
+                reader.feed_eof()
+                await task
+            if not disconnect:
+                self.assertIn({"id": 7, "ok": False, "error": "timeout"},
+                              [json.loads(call.args[0]) for call in writer.write.call_args_list])
+            self.assertEqual(self.bridge.items, before)
+            self.assertEqual(self.bridge.queue_version, 0)
 
     async def test_slow_favorite_request_does_not_block_pause(self):
         entered, release = asyncio.Event(), asyncio.Event()

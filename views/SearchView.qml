@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 
 // Search: a field, filter chips, and one list of results. With an empty
@@ -12,7 +13,7 @@ Item {
   property var svc: null
   property QtObject bar: null
   property var panel: null
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property string family: bar ? bar.fontFamily : Style.font.family
 
   property string query: ""
@@ -121,7 +122,7 @@ Item {
   Timer { id: debounce; interval: 350; onTriggered: view.run() }
 
   Column {
-    id: top
+    id: searchHeader
     width: parent.width
     spacing: Style.space(8)
 
@@ -159,7 +160,7 @@ Item {
   RowList {
     id: list
     svc: view.svc
-    anchors.top: top.bottom
+    anchors.top: searchHeader.bottom
     anchors.topMargin: Style.space(8)
     anchors.left: parent.left
     anchors.right: parent.right

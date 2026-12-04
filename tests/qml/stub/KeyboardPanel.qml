@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // Test stand-in for the Omarchy shell's KeyboardPanel (a layer-shell window
 // that takes the keyboard). PanelScene.qml renders the real Panel.qml into
@@ -38,7 +39,7 @@ Item {
     objectName: "panelCard"
     anchors.fill: parent
     radius: Style.cornerRadius
-    color: Color.popups.background
+    color: Commons.Color.popups.background
 
     Item {
       id: contentHolder

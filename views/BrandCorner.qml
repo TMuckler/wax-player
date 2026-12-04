@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Icons.js" as Icons
 
 // Wax's name, small and quiet, the gear (Settings) and the power button:
@@ -11,7 +12,7 @@ Row {
   id: root
 
   property var svc: null
-  property color foreground: Color.foreground
+  property color foreground: Commons.Color.foreground
   property string fontFamily: Style.font.family
   property bool settingsOpen: false
 
@@ -64,7 +65,7 @@ Row {
     minSize: Style.space(28)
     iconText: Icons.gear
     iconSize: Style.font.body
-    foreground: root.settingsOpen ? Color.accent : root.foreground
+    foreground: root.settingsOpen ? Commons.Color.accent : root.foreground
     selected: root.settingsOpen
     visible: root.reachable
     opacity: root.settingsOpen || hot ? 1 : 0.45
@@ -79,7 +80,7 @@ Row {
     minSize: Style.space(28)
     iconText: Icons.power
     iconSize: Style.font.body
-    foreground: root.closed ? Color.accent : root.foreground
+    foreground: root.closed ? Commons.Color.accent : root.foreground
     selected: root.closed
     visible: root.reachable || root.closed
     opacity: root.closed || hot ? 1 : 0.45

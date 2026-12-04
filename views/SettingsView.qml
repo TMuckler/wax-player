@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 import "../lib/Icons.js" as Icons
 
@@ -20,7 +21,7 @@ Item {
 
   property var svc: null
   readonly property bool inputFocused: connectionForm.visible && connectionForm.inputFocused
-  property color fg: Color.foreground
+  property color fg: Commons.Color.foreground
   property string family: Style.font.family
 
   signal backRequested()
@@ -270,7 +271,7 @@ Item {
     Rectangle {
       anchors.fill: parent
       radius: Style.spacing.labelGap
-      color: rowShell.focused ? Style.selectedFillFor(rowShell.fg, Color.accent)
+      color: rowShell.focused ? Style.selectedFillFor(rowShell.fg, Commons.Color.accent)
                               : (rowHover.containsMouse ? Util.alpha(rowShell.fg, 0.05) : "transparent")
     }
 
@@ -329,14 +330,14 @@ Item {
     width: Style.space(38)
     height: Style.space(20)
     radius: height / 2
-    color: active ? Util.alpha(Color.accent, 0.35) : Util.alpha(fg, 0.12)
+    color: active ? Util.alpha(Commons.Color.accent, 0.35) : Util.alpha(fg, 0.12)
     border.width: 1
-    border.color: active ? Color.accent : Util.alpha(fg, 0.25)
+    border.color: active ? Commons.Color.accent : Util.alpha(fg, 0.25)
     Rectangle {
       width: parent.height - 4
       height: width
       radius: width / 2
-      color: toggle.active ? Color.accent : toggle.fg
+      color: toggle.active ? Commons.Color.accent : toggle.fg
       anchors.verticalCenter: parent.verticalCenter
       x: toggle.active ? parent.width - width - 2 : 2
       Behavior on x { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
@@ -352,15 +353,15 @@ Item {
     width: chipText.implicitWidth + Style.space(16)
     height: Style.space(24)
     radius: Style.space(12)
-    color: active ? Style.selectedFillFor(fg, Color.accent) : "transparent"
+    color: active ? Style.selectedFillFor(fg, Commons.Color.accent) : "transparent"
     border.width: 1
-    border.color: active ? Color.accent : Util.alpha(fg, 0.2)
+    border.color: active ? Commons.Color.accent : Util.alpha(fg, 0.2)
     Text {
       id: chipText
       anchors.centerIn: parent
       text: chip.label
       textFormat: Text.PlainText
-      color: chip.active ? Color.accent : Util.alpha(chip.fg, 0.8)
+      color: chip.active ? Commons.Color.accent : Util.alpha(chip.fg, 0.8)
       font.family: root.family
       font.pixelSize: Style.font.caption
     }
@@ -413,15 +414,15 @@ Item {
     width: qbtnText.implicitWidth + Style.space(20)
     height: Style.space(26)
     radius: Style.space(6)
-    color: focused ? Style.selectedFillFor(fg, Color.accent) : Util.alpha(fg, 0.06)
+    color: focused ? Style.selectedFillFor(fg, Commons.Color.accent) : Util.alpha(fg, 0.06)
     border.width: danger || focused ? 1 : 0
-    border.color: danger ? Color.urgent : Color.accent
+    border.color: danger ? Commons.Color.urgent : Commons.Color.accent
     Text {
       id: qbtnText
       anchors.centerIn: parent
       text: qbtn.label
       textFormat: Text.PlainText
-      color: qbtn.danger ? Color.urgent : (qbtn.focused ? Color.accent : qbtn.fg)
+      color: qbtn.danger ? Commons.Color.urgent : (qbtn.focused ? Commons.Color.accent : qbtn.fg)
       font.family: root.family
       font.pixelSize: Style.font.caption
     }
@@ -484,7 +485,7 @@ Item {
           Rectangle {
             anchors.fill: parent
             radius: Style.spacing.labelGap
-            color: navFocused ? Style.selectedFillFor(root.fg, Color.accent) : "transparent"
+            color: navFocused ? Style.selectedFillFor(root.fg, Commons.Color.accent) : "transparent"
           }
           Text {
             anchors.left: parent.left
@@ -492,7 +493,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             text: modelData.label
             textFormat: Text.PlainText
-            color: modelData.key === root.section ? Color.accent : Util.alpha(root.fg, 0.85)
+            color: modelData.key === root.section ? Commons.Color.accent : Util.alpha(root.fg, 0.85)
             font.family: root.family
             font.pixelSize: Style.font.body
             font.bold: modelData.key === root.section
@@ -537,7 +538,7 @@ Item {
           Rectangle {
             anchors.fill: parent
             radius: Style.spacing.labelGap
-            color: root.column === "content" && root.cursor === 1 ? Style.selectedFillFor(root.fg, Color.accent) : "transparent"
+            color: root.column === "content" && root.cursor === 1 ? Style.selectedFillFor(root.fg, Commons.Color.accent) : "transparent"
           }
           MouseArea { anchors.fill: parent; onClicked: root.pointAt(1) }
           Row {
@@ -574,7 +575,7 @@ Item {
               Rectangle {
                 anchors.fill: parent
                 radius: Style.spacing.labelGap
-                color: bandCell.bandFocused ? Style.selectedFillFor(root.fg, Color.accent) : "transparent"
+                color: bandCell.bandFocused ? Style.selectedFillFor(root.fg, Commons.Color.accent) : "transparent"
               }
 
               Column {
@@ -611,11 +612,11 @@ Item {
                   }
                   Rectangle {
                     width: Style.space(14); height: width; radius: width / 2
-                    color: bandCell.db !== 0 ? Color.accent : root.fg
+                    color: bandCell.db !== 0 ? Commons.Color.accent : root.fg
                     anchors.horizontalCenter: parent.horizontalCenter
                     y: (parent.height / 2) - (bandCell.db / 12) * (parent.height / 2) - height / 2
                     border.width: bandCell.bandFocused ? 2 : 0
-                    border.color: Util.alpha(Color.accent, 0.6)
+                    border.color: Util.alpha(Commons.Color.accent, 0.6)
                   }
                 }
                 Text {

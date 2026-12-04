@@ -1,7 +1,7 @@
 import QtQuick
 import QtTest
 import Quickshell
-import qs.Commons
+import qs.Commons as Commons
 import "views" as Views
 import "lib/Model.js" as Model
 
@@ -36,11 +36,11 @@ ShellRoot {
     visible: true
     implicitWidth: 560
     implicitHeight: 640
-    color: Color.popups.background
+    color: Commons.Color.popups.background
     Rectangle {
       id: stage
       anchors.fill: parent
-      color: Color.popups.background
+      color: Commons.Color.popups.background
       Views.SettingsView {
         id: settingsView
         anchors.fill: parent

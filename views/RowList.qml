@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "../lib/Model.js" as Model
 import "../lib/Icons.js" as Icons
 
@@ -19,7 +20,7 @@ ListView {
   property string playingId: ""
   property var actionsFor: function (row) { return [] }
   property string emptyText: ""
-  property color fg: bar ? bar.foreground : Color.foreground
+  property color fg: bar ? bar.foreground : Commons.Color.foreground
   property string family: bar ? bar.fontFamily : Style.font.family
 
   signal activated(int index)
@@ -99,7 +100,7 @@ ListView {
         visible: !!cell.modelData.more
         text: "Show all"
         textFormat: Text.PlainText
-        color: headerMouse.containsMouse ? Color.accent : Util.alpha(list.fg, 0.45)
+        color: headerMouse.containsMouse ? Commons.Color.accent : Util.alpha(list.fg, 0.45)
         font.family: list.family
         font.pixelSize: Style.font.caption
         font.underline: headerMouse.containsMouse
@@ -119,8 +120,8 @@ ListView {
       visible: !cell.isHeader
       anchors.fill: parent
       radius: Style.spacing.labelGap
-      color: cell.selected ? Style.selectedFillFor(list.fg, Color.accent)
-        : rowHover.hovered ? Style.hoverFillFor(list.fg, Color.accent) : "transparent"
+      color: cell.selected ? Style.selectedFillFor(list.fg, Commons.Color.accent)
+        : rowHover.hovered ? Style.hoverFillFor(list.fg, Commons.Color.accent) : "transparent"
     }
 
     HoverHandler { id: rowHover; enabled: !cell.isHeader }
@@ -165,7 +166,7 @@ ListView {
           text: (cell.now ? Icons.play + " " : "") + (cell.item ? cell.item.title : "")
           textFormat: Text.PlainText
           elide: Text.ElideRight
-          color: cell.now ? Color.accent : list.fg
+          color: cell.now ? Commons.Color.accent : list.fg
           font.family: list.family
           font.pixelSize: Style.font.body
         }
@@ -198,7 +199,7 @@ ListView {
             enabled: cell.showActions
             iconText: modelData.icon
             iconSize: Style.font.icon
-            foreground: actionButton.hot ? Color.accent : Util.alpha(list.fg, 0.75)
+            foreground: actionButton.hot ? Commons.Color.accent : Util.alpha(list.fg, 0.75)
             fontFamily: list.family
             tooltipText: modelData.tip
             onClicked: { list.cursor = cell.index; list.action(actionButton.modelData.name, cell.index) }
