@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.2 — Interruptible playback
+
+- Pause or stop while mpv opens a stream, including during queue navigation and session restore. A delayed stream respects the latest transport command.
+- Cancel pending Radio and Play selections when a newer playback command arrives.
+
 ## 2.3.1 — Local connections and queue imports
 
 - Connect directly to loopback HTTP servers for API requests, artwork, and playback, even when a proxy is configured.

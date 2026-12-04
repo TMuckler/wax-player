@@ -45,6 +45,7 @@ class Server:
         self.old_lyrics = False
         self.redirect = False
         self.audio = wav_data()
+        self.stream_gate = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -74,6 +75,8 @@ class Server:
                 album = {"id": "al1", "name": "Album", "artist": "Artist", "artistId": "ar1", "song": [song(), song(SONG2)], "coverArt": "cover1"}
                 playlist = {"id": "pl1", "name": "My playlist", "entry": [song(), song(), song(SONG2)]}
                 if endpoint == "stream":
+                    if fixture.stream_gate and query["id"] == [SONG]:
+                        fixture.stream_gate.wait(5)
                     data = fixture.audio
                     offset = int(self.headers.get("Range", "bytes=0-").split("=")[1].split("-")[0])
                     ranged = "Range" in self.headers
@@ -283,6 +286,42 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(filters)
         await self.bridge.dispatch("transport", {"action": "play"})
         await self.until(lambda: self.bridge.position > 3.1)
+
+    async def start_delayed_stream(self):
+        self.server.stream_gate = threading.Event()
+        task = asyncio.create_task(self.bridge.dispatch("play", {"trackId": SONG}))
+        self.addCleanup(self.server.stream_gate.set)
+        await self.until(lambda: any(ep == "stream" for ep, _ in self.server.calls))
+        return task
+
+    async def test_pause_before_mpv_loads_stream_stays_paused(self):
+        play = await self.start_delayed_stream()
+        try:
+            await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "pause"}), 1)
+            self.assertTrue(await self.bridge.player.command("get_property", "pause"))
+            self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Paused")
+            self.assertFalse(play.done())
+        finally:
+            self.server.stream_gate.set()
+        await play
+        self.assertTrue(self.bridge.loaded)
+        self.assertTrue(await self.bridge.player.command("get_property", "pause"))
+        self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Paused")
+
+    async def test_stop_before_mpv_loads_stream_and_play_another_track(self):
+        play = await self.start_delayed_stream()
+        try:
+            await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "stop"}), 1)
+            with self.assertRaisesRegex(Error, "superseded"):
+                await asyncio.wait_for(play, 1)
+            self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Stopped")
+            await asyncio.wait_for(self.bridge.dispatch("play", {"trackId": SONG2}), 2)
+        finally:
+            self.server.stream_gate.set()
+        await self.until(lambda: self.bridge.position > 0.1)
+        self.assertEqual(self.bridge.current["trackId"], SONG2)
+        self.assertTrue(self.bridge.playing)
+        self.assertEqual(self.bridge.error, "")
 
     async def test_duplicate_queue_occurrences_move_remove_and_play(self):
         await self.bridge.dispatch("play", {"playlistId": "playlist:pl1"})

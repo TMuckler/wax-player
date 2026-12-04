@@ -19,6 +19,7 @@ class Player:
         self.reader_task = None
         self.closing = False
         self.loading = None
+        self.entry_id = None
 
     async def start(self, *, direct_http=False):
         if self.process and self.process.returncode is None:
@@ -56,11 +57,14 @@ class Player:
                     else:
                         future.set_exception(Error("playback-error"))
                 elif "event" in msg:
-                    if self.loading and not self.loading.done():
-                        if msg["event"] == "file-loaded":
-                            self.loading.set_result(None)
-                        elif msg["event"] == "end-file" and msg.get("reason") == "error":
-                            self.loading.set_exception(Error("playback-error"))
+                    event = msg["event"]
+                    if event == "start-file":
+                        self.entry_id = msg.get("playlist_entry_id")
+                    elif self.loading is not None:
+                        if event == "file-loaded":
+                            self.loading.put_nowait((self.entry_id, None))
+                        elif event == "end-file":
+                            self.loading.put_nowait((msg.get("playlist_entry_id"), "playback-error"))
                     self.on_event(msg)
         except (OSError, ValueError):
             pass
@@ -69,8 +73,8 @@ class Player:
                 if not future.done():
                     future.set_exception(Error("player-closed"))
             self.pending.clear()
-            if self.loading and not self.loading.done():
-                self.loading.set_exception(Error("player-closed"))
+            if self.loading is not None:
+                self.loading.put_nowait((None, "player-closed"))
             if not self.closing:
                 self.on_event({"event": "disconnected"})
 
@@ -91,17 +95,26 @@ class Player:
             self.pending.pop(ident, None)
 
     async def load(self, url, position=0):
-        self.loading = asyncio.get_running_loop().create_future()
+        events = asyncio.Queue()
+        self.loading = events
         try:
-            await self.command("loadfile", url, "replace", -1, {"start": str(position)})
-            await asyncio.wait_for(self.loading, 20)
+            reply = await self.command("loadfile", url, "replace", -1, {"start": str(position)})
+            # Older mpv releases return no entry ID from loadfile.
+            ident = reply.get("playlist_entry_id") if isinstance(reply, dict) else None
+            if ident is None:
+                ident = await self.command("get_property", "playlist/0/id")
+            async with asyncio.timeout(20):
+                while True:
+                    entry, error = await events.get()
+                    if error == "player-closed" or entry == ident:
+                        if error:
+                            raise Error(error)
+                        return
         except TimeoutError:
-            await self.command("stop")
             raise Error("playback-error") from None
         finally:
-            if self.loading.done() and not self.loading.cancelled():
-                self.loading.exception()
-            self.loading = None
+            if self.loading is events:
+                self.loading = None
 
     async def stop(self):
         self.closing = True

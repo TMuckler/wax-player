@@ -316,7 +316,7 @@ Item {
     var p = Object.assign({}, root.pending)
     p[id] = { cb: cb || null, deadline: Date.now() + (timeoutMs || 25000) }
     root.pending = p
-    if (op === "queue.add" || op === "play") args = Object.assign({}, args, { deadlineMs: p[id].deadline })
+    if (op === "queue.add" || op === "play" || op === "radio") args = Object.assign({}, args, { deadlineMs: p[id].deadline })
     sock.write(JSON.stringify({ id: id, op: op, args: args || {} }) + "\n")
     sock.flush()
     return id

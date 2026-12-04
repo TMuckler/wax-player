@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.bridge import Bridge
+from backend.player import Player
 from backend.navidrome import Error, credentials, private_json
 
 
@@ -89,7 +90,49 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(e == "player" and d["trackId"] == "new" and d["playbackStatus"] == "Stopped" for e, d in emitted))
         self.assertEqual(self.bridge.error, "playback-error")
 
+    async def test_stop_during_restart_ping_prevents_session_autoplay(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def ping(endpoint):
+            entered.set()
+            await release.wait()
+
+        self.bridge.api.request = ping
+        restart = asyncio.create_task(self.bridge.dispatch("engine.restart", {}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "stop"}), 1)
+        finally:
+            release.set()
+        await restart
+        self.assertEqual(self.bridge.status, "ready")
+        self.assertEqual(self.bridge.player.loads, [])
+        self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Stopped")
+
+    async def test_late_signin_after_signout_cannot_restore_account(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def ping(*args):
+            entered.set()
+            await release.wait()
+
+        with patch("backend.navidrome.Client.request", ping):
+            connect = asyncio.create_task(self.bridge.dispatch("connection.save", {
+                "url": self.config["url"], "username": "test", "password": "test-only"}))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "pause"}), 1)
+                self.assertFalse(self.bridge.playing)
+                await self.bridge.dispatch("signout", {})
+            finally:
+                release.set()
+            with self.assertRaisesRegex(Error, "superseded"):
+                await connect
+        self.assertFalse(self.bridge.account["signedIn"])
+        self.assertFalse(self.kwargs["config"].exists())
+
     async def test_failed_start_cleans_up_player(self):
+        self.bridge.status = "stopped"
         self.bridge.player.command = AsyncMock(side_effect=Error("playback-error"))
         self.bridge.player.stop = AsyncMock()
         with self.assertRaises(Error):
@@ -139,6 +182,78 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                 runner.cancel()
                 await asyncio.gather(runner, return_exceptions=True)
 
+    async def test_replaced_mpv_entry_cannot_complete_new_load(self):
+        player = Player(lambda event: None)
+        player.closing = True
+        reader = asyncio.StreamReader()
+        submitted = asyncio.Event()
+
+        async def loadfile(*args):
+            submitted.set()
+            return {"playlist_entry_id": 2}
+
+        def event(name, **fields):
+            reader.feed_data((json.dumps({"event": name, **fields}) + "\n").encode())
+
+        player.command = loadfile
+        reading = asyncio.create_task(player.read(reader))
+        load = asyncio.create_task(player.load("stream"))
+        try:
+            await submitted.wait()
+            event("start-file", playlist_entry_id=1)
+            event("file-loaded")
+            event("end-file", reason="error", playlist_entry_id=1)
+            await asyncio.sleep(0)
+            event("start-file", playlist_entry_id=2)
+            await asyncio.sleep(0)
+            self.assertFalse(load.done())
+            event("file-loaded")
+            await asyncio.wait_for(load, 1)
+        finally:
+            reader.feed_eof()
+            await reading
+            await asyncio.gather(load, return_exceptions=True)
+
+    async def test_late_stream_completion_after_stop_is_ignored(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_load(url, position):
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # Model a completion already in flight when Stop was accepted.
+                await release.wait()
+
+        self.bridge.player.load = delayed_load
+        play = asyncio.create_task(self.bridge.dispatch("queue.jump", {"index": 1}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "stop"}), 1)
+        finally:
+            release.set()
+        with self.assertRaisesRegex(Error, "superseded"):
+            await play
+        self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Stopped")
+        self.assertFalse(self.bridge.buffering)
+        self.bridge.api.request.assert_not_awaited()
+
+    async def test_queue_jump_waiting_for_cover_cannot_undo_stop(self):
+        entered = asyncio.Event()
+
+        async def cover(ident):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.bridge.api.cover = cover
+        jump = asyncio.create_task(self.bridge.dispatch("queue.jump", {"index": 1}))
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(self.bridge.dispatch("transport", {"action": "stop"}), 1)
+        with self.assertRaisesRegex(Error, "superseded"):
+            await asyncio.wait_for(jump, 1)
+        self.assertEqual(self.bridge.player.loads, [])
+        self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Stopped")
+
     async def test_slow_queue_import_allows_pause_and_stop(self):
         entered, release = asyncio.Event(), asyncio.Event()
         async def delayed(ident):
@@ -176,6 +291,36 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(self.bridge.current["trackId"], "one")
         self.assertFalse(self.bridge.playing)
+
+    async def test_late_radio_results_cannot_override_pause_or_stop(self):
+        before = list(self.bridge.items)
+        self.bridge.api.song = AsyncMock(return_value={"trackId": "seed"})
+        for action in ("pause", "stop"):
+            with self.subTest(action=action):
+                entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+                async def recommendations(endpoint, **args):
+                    entered.set()
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        raise
+                    return {"similarSongs2": {"song": [{"id": "late"}]}}
+
+                self.bridge.api.request = recommendations
+                radio = asyncio.create_task(self.bridge.dispatch("radio", {"trackId": "seed"}))
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    await asyncio.wait_for(self.bridge.dispatch("transport", {"action": action}), 1)
+                    await asyncio.wait_for(cancelled.wait(), 1)
+                finally:
+                    release.set()
+                with self.assertRaisesRegex(Error, "superseded"):
+                    await radio
+                self.assertEqual(self.bridge.items, before)
+                self.assertFalse(self.bridge.playing)
+                self.assertEqual(self.bridge.player.loads, [])
 
     async def test_import_cannot_commit_to_a_different_account(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -309,7 +454,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cached_cover_missing_after_restart_is_refetched(self):
         self.bridge.items[0].update(coverId="cover", thumb=(self.root / "evicted.img").as_uri())
-        await self.bridge.load(0)
+        await self.bridge.dispatch("queue.jump", {"index": 0})
         self.bridge.api.cover.assert_awaited_once_with("cover")
 
     async def test_seeked_reports_clamped_position(self):

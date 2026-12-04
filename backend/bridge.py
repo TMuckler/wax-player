@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ID = "local.wax.player"
 VERSION = json.loads((ROOT / "manifest.json").read_text())["version"]
 MAX_QUEUE = 10000
+IMPORT_OPS = ("play", "radio", "queue.add")
 
 
 def number(value, low, high, integer=False):
@@ -52,6 +53,7 @@ class Bridge:
         self.status = "stopped"
         self.error = ""
         self.want_running = not bool(os.environ.get("WAX_NO_LAUNCH"))
+        self.stop_during_start = False
         self.start_paused = os.environ.get("WAX_START_PAUSED") == "1"
         self.start_volume = None
         raw_volume = os.environ.get("WAX_START_VOLUME", "")
@@ -68,6 +70,8 @@ class Bridge:
         self.playing = False
         self.buffering = False
         self.loaded = False
+        self.load_task = None
+        self.load_paused = False
         self.queue_version = 0
         self.epoch = 0
         self.eq = {"bands": [0] * 10, "preamp": 0, "loudness": False}
@@ -77,8 +81,10 @@ class Bridge:
         self.lock = asyncio.Lock()
         self.library_lock = asyncio.Lock()
         self.import_lock = asyncio.Lock()
+        self.connection_request = 0
         self.engine_generation = 0
         self.play_intent = 0
+        self.selection_task = None
         self.done = asyncio.Event()
         self.tasks = set()
         self.mpris = None
@@ -134,9 +140,14 @@ class Bridge:
     def current(self):
         return self.items[self.index] if 0 <= self.index < len(self.items) else {}
 
+    @property
+    def wants_playback(self):
+        return not self.load_paused if self.load_task else self.playing
+
     def snapshot(self):
+        playing = self.wants_playback
         return dict(self.current, position=self.position, duration=self.duration or self.current.get("duration", 0),
-                    playing=self.playing, playbackStatus="Playing" if self.playing else "Paused" if self.loaded else "Stopped",
+                    playing=playing, playbackStatus="Playing" if playing else "Paused" if self.loaded or self.load_task else "Stopped",
                     buffering=self.buffering, volume=self.volume, muted=self.muted,
                     repeat=self.repeat, at=int(time.time() * 1000))
 
@@ -175,7 +186,7 @@ class Bridge:
         if not self.api:
             return
         private_json(self.state_path, {"identity": self.api.config["url"] + "\0" + self.api.config["username"],
-                     "items": self.items, "index": self.index, "position": self.position, "playing": self.playing,
+                     "items": self.items, "index": self.index, "position": self.position, "playing": self.wants_playback,
                      "volume": self.volume, "muted": self.muted, "repeat": self.repeat})
         self.saved_at = time.monotonic()
 
@@ -187,6 +198,8 @@ class Bridge:
         if event["event"] == "property-change":
             name, value = event.get("name"), event.get("data")
             if value is None:
+                return
+            if name in ("time-pos", "duration", "paused-for-cache") and not self.loaded:
                 return
             if name == "time-pos":
                 self.position = max(0, value)
@@ -212,7 +225,7 @@ class Bridge:
         elif event["event"] == "end-file":
             if event.get("reason") == "eof" and self.loaded:
                 self.spawn(self.finished(self.epoch))
-            elif event.get("reason") == "error":
+            elif event.get("reason") == "error" and self.loaded:
                 self.playing = False
                 self.loaded = False
                 self.error = "playback-error"
@@ -233,63 +246,108 @@ class Bridge:
                 await api.request("scrobble", id=ident, submission="true" if submission else "false")
 
     async def finished(self, epoch):
-        async with self.lock:
-            if epoch != self.epoch or not self.loaded:
-                return
-            try:
+        try:
+            async with self.playback_change():
+                if epoch != self.epoch or not self.loaded:
+                    return
                 if self.repeat == "ONE":
-                    await self.load(self.index)
+                    self.begin_load(self.index)
                 else:
                     await self.advance(1, eof=True)
-            except Error as e:
+        except Error as e:
+            if e.code != "superseded" and epoch == self.epoch:
                 self.error = e.code
                 self.playing = False
                 self.emit("engine", self.engine())
                 self.publish()
 
-    async def start(self):
+    @contextlib.asynccontextmanager
+    async def playback_change(self):
+        # Serialize the queue decision, then acknowledge its stream load outside
+        # the lock. Commands that didn't start a load needn't wait for one.
+        async with self.lock:
+            previous = self.load_task
+            yield
+            pending = self.load_task
+        if pending is not None and pending is not previous:
+            await self.wait_playback_task(pending)
+
+    async def wait_playback_task(self, task):
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise Error("superseded") from None
+
+    async def start(self, restart=False):
+        async with self.lock:
+            if restart:
+                await self.stop()
+            if self.status in ("ready", "starting"):
+                return self.engine()
+            self.want_running = True
+            self.error = ""
+            api = self.api
+            generation = self.engine_generation
+            self.stop_during_start = False
+            self.status = "starting" if api else "unconfigured"
+            self.emit("engine", self.engine())
+            if not api:
+                return self.engine()
+
+        try:
+            await api.request("ping")
+        except Error as e:
+            if generation == self.engine_generation:
+                self.start_failed(e)
+            raise
+        async with self.playback_change():
+            if generation != self.engine_generation or self.done.is_set():
+                raise Error("superseded")
+            await self.start_player(restore=not self.stop_during_start)
+        return self.engine()
+
+    def start_failed(self, error):
+        self.error = error.code
+        self.status = "stopped"
+        self.want_running = False
+        self.loaded = self.playing = self.buffering = False
+        if error.code == "auth-failed":
+            self.account["signedIn"] = False
+        self.publish()
+        self.emit("account", self.account)
+        self.emit("engine", self.engine())
+
+    async def start_player(self, *, restore=True):
         self.want_running = True
         self.error = ""
-        if not self.api:
-            self.status = "unconfigured"
-            self.emit("engine", self.engine())
-            return
-        self.status = "starting"
-        self.emit("engine", self.engine())
+        self.account["signedIn"] = True
         try:
-            await self.api.request("ping")
-            self.account["signedIn"] = True
             volume, muted = self.start_volume if self.start_volume is not None else self.volume, self.muted
             await self.player.start(direct_http=self.api.direct_http)
             self.status = "ready"
             await self.player.command("set_property", "volume", volume)
             await self.player.command("set_property", "mute", muted)
             await self.apply_eq(self.eq)
-            if self.current and not self.loaded:
-                await self.load(self.index, paused=self.start_paused or not self.resume_playing, position=self.position)
+            if restore and self.current and not self.loaded:
+                self.begin_load(self.index, paused=self.start_paused or not self.resume_playing, position=self.position)
         except Error as e:
-            self.error = e.code
-            self.status = "stopped"
-            self.want_running = False
             with contextlib.suppress(Error):
                 await self.player.stop()
-            self.loaded = self.playing = self.buffering = False
-            self.publish()
-            if e.code == "auth-failed":
-                self.account["signedIn"] = False
+            self.start_failed(e)
             raise
-        finally:
-            self.emit("account", self.account)
-            self.emit("engine", self.engine())
+        self.emit("account", self.account)
+        self.emit("engine", self.engine())
 
     async def stop(self):
         self.engine_generation += 1
-        self.resume_playing = self.playing
+        self.resume_playing = self.wants_playback
         self.save()
+        self.cancel_load()
         self.epoch += 1
         await self.player.stop()
-        self.loaded = False
-        self.playing = False
+        self.loaded = self.playing = self.buffering = False
         self.want_running = False
         self.status = "stopped"
         self.emit("engine", self.engine())
@@ -303,10 +361,16 @@ class Bridge:
             return
         track["thumb"] = await api.cover(track.get("coverId"))
 
-    async def load(self, index, paused=False, position=0, *, cover_checked=False):
+    def cancel_load(self):
+        if self.load_task is not None:
+            self.load_task.cancel()
+            self.load_task = None
+
+    def begin_load(self, index, paused=False, position=0, *, cover_checked=False):
         index = number(index, 0, len(self.items) - 1, True)
         if self.status != "ready":
             raise Error("engine-stopped")
+        self.cancel_load()
         self.epoch += 1
         self.index = index
         self.loaded = False
@@ -316,27 +380,47 @@ class Bridge:
         self.listened = 0
         self.scrobbled = False
         self.listen_at = time.monotonic()
-        self.buffering = False
+        self.load_paused = paused
+        self.buffering = True
+        self.load_task = self.spawn(self.open_stream(self.api, self.current, position, cover_checked))
+        self.changed_queue()
+        return self.load_task
+
+    def check_current_load(self):
+        if self.load_task is not asyncio.current_task():
+            raise Error("superseded")
+
+    async def open_stream(self, api, track, position, cover_checked):
         try:
             if not cover_checked:
-                await self.ensure_cover(self.api, self.current)
-            await self.player.command("set_property", "pause", paused)
+                await self.ensure_cover(api, track)
+                self.check_current_load()
+            await self.player.command("set_property", "pause", self.load_paused)
+            self.check_current_load()
             # Per-file start option avoids racing a seek against file-loaded.
-            await self.player.load(self.api.url("stream", id=self.current["trackId"]), position)
+            await self.player.load(api.url("stream", id=track["trackId"]), position)
+            self.check_current_load()
         except Error as e:
+            self.check_current_load()
             # A rejected loadfile command can leave the previous song playing.
             with contextlib.suppress(Error):
                 await self.player.command("stop")
+            self.check_current_load()
             self.loaded = self.playing = self.buffering = False
             self.error = e.code
+            self.load_task = None
             self.changed_queue()
             self.emit("engine", self.engine())
             raise
+        finally:
+            if self.load_task is asyncio.current_task():
+                self.load_task = None
         self.loaded = True
-        self.playing = not paused
+        self.buffering = False
+        self.playing = not self.load_paused
         self.error = ""
         self.changed_queue()
-        self.spawn(self.scrobble(self.api, self.current["trackId"], False))
+        self.spawn(self.scrobble(api, track["trackId"], False))
 
     async def advance(self, direction, eof=False):
         if not self.items:
@@ -351,13 +435,13 @@ class Bridge:
             if direction < 0:
                 index = 0
             else:
-                self.playing = False
-                self.loaded = False
+                self.cancel_load()
+                self.playing = self.loaded = self.buffering = False
                 await self.player.command("stop")
                 self.save()
                 self.publish()
                 return
-        await self.load(index, paused=not self.playing and not eof)
+        self.begin_load(index, paused=not self.wants_playback and not eof)
 
     async def apply_eq(self, args):
         bands = args.get("bands")
@@ -426,12 +510,18 @@ class Bridge:
             return {"suggestions": []}
         if op in ("play", "radio", "transport", "queue.jump"):
             self.play_intent += 1
-        if op in ("play", "queue.add"):
+            if self.selection_task is not None:
+                self.selection_task.cancel()
+        if op == "connection.save":
+            return await self.connect(args)
+        if op in ("engine.start", "engine.restart"):
+            return await self.start(restart=op == "engine.restart")
+        if op in IMPORT_OPS:
             return await self.import_tracks(op, args, pending_imports)
         if op in ("like", "playlist.create", "playlist.add"):
             async with self.library_lock:
                 return await self.library_mutate(op, args)
-        async with self.lock:
+        async with self.playback_change():
             return await self.mutate(op, args)
 
     def ready_api(self):
@@ -442,7 +532,19 @@ class Bridge:
         return self.api
 
     async def fetch_import(self, api, op, args):
-        if op == "play":
+        if op == "radio":
+            ident = text(args.get("trackId"))
+            seed = await api.song(ident)
+            try:
+                rows = (await api.request("getSimilarSongs2", id=ident, count=50)).get("similarSongs2", {}).get("song", [])
+            except Error as e:
+                if e.code not in ("api-error", "not-found"):
+                    raise
+                rows = []
+            if not rows:
+                rows = (await api.request("getRandomSongs", size=50)).get("randomSongs", {}).get("song", [])
+            tracks = [seed] + await api.items([r for r in rows if r["id"] != ident], art=False)
+        elif op == "play":
             if args.get("playlistId"):
                 tracks = await api.playlist_tracks(text(args["playlistId"]))
             else:
@@ -463,24 +565,36 @@ class Bridge:
             raise Error("queue-too-large")
         return tracks
 
+    async def prepare_selection(self, api, op, args):
+        tracks = await self.fetch_import(api, op, args)
+        if boolean(args.get("shuffle", False)):
+            random.shuffle(tracks)
+        ident = args.get("trackId")
+        index = next((i for i, track in enumerate(tracks) if track["trackId"] == ident), 0)
+        await self.ensure_cover(api, tracks[index])
+        return tracks, index
+
     async def import_tracks(self, op, args, pending_imports):
         api = self.ready_api()
         generation = self.engine_generation
         intent = self.play_intent
-        play = op == "play"
+        play = op != "queue.add"
         play_next = not play and boolean(args.get("next", False))
         deadline = args.get("deadlineMs")
         if deadline is not None:
             deadline = number(deadline, 0, 2**53 - 1) / 1000
         try:
-            async with asyncio.timeout(None if deadline is None else deadline - time.time()) as timer, self.import_lock:
-                tracks = await self.fetch_import(api, op, args)
+            async with asyncio.timeout(None if deadline is None else deadline - time.time()), self.import_lock:
                 if play:
-                    if boolean(args.get("shuffle", False)):
-                        random.shuffle(tracks)
-                    ident = args.get("trackId")
-                    index = next((i for i, item in enumerate(tracks) if item["trackId"] == ident), 0)
-                    await self.ensure_cover(api, tracks[index])
+                    if intent != self.play_intent:
+                        raise Error("superseded")
+                    self.selection_task = self.spawn(self.prepare_selection(api, op, args))
+                    try:
+                        tracks, index = await self.wait_playback_task(self.selection_task)
+                    finally:
+                        self.selection_task = None
+                else:
+                    tracks = await self.fetch_import(api, op, args)
 
                 async with self.lock:
                     if deadline is not None and time.time() >= deadline:
@@ -493,19 +607,19 @@ class Bridge:
                     if play:
                         if intent != self.play_intent:
                             raise Error("superseded")
-                        # Finish the mpv load once the new queue has been committed.
-                        timer.reschedule(None)
                         if pending_imports is not None:
                             pending_imports.discard(asyncio.current_task())
                         self.items = tracks
-                        await self.load(index, cover_checked=True)
+                        pending = self.begin_load(index, cover_checked=True)
                     else:
                         if len(self.items) + len(tracks) > MAX_QUEUE:
                             raise Error("queue-too-large")
                         at = self.index + 1 if play_next else len(self.items)
                         self.items[at:at] = tracks
                         self.changed_queue()
-                    return {"done": True}
+                        return {"done": True}
+            await self.wait_playback_task(pending)
+            return {"done": True}
         except TimeoutError:
             raise Error("timeout") from None
 
@@ -543,14 +657,19 @@ class Bridge:
                 self.emit("library", {})
             return {"added": True}
 
-    async def mutate(self, op, args):
-        if op == "connection.save":
-            if not args.get("password") and self.api and args.get("url", "").rstrip("/") == self.api.config["url"] and args.get("username") == self.api.config["username"]:
-                config = self.api.config
-            else:
-                config = credentials(args.get("url"), args.get("username"), args.get("password"))
-            api = Client(config, self.cache)
-            await api.request("ping")  # Failed sign-in leaves the old account intact.
+    async def connect(self, args):
+        self.connection_request += 1
+        request = self.connection_request
+        generation = self.engine_generation
+        if not args.get("password") and self.api and args.get("url", "").rstrip("/") == self.api.config["url"] and args.get("username") == self.api.config["username"]:
+            config = self.api.config
+        else:
+            config = credentials(args.get("url"), args.get("username"), args.get("password"))
+        api = Client(config, self.cache)
+        await api.request("ping")  # Failed sign-in leaves the old account intact.
+        async with self.playback_change():
+            if request != self.connection_request or generation != self.engine_generation or self.done.is_set():
+                raise Error("superseded")
             await self.stop()
             changed = not self.api or (self.api.config["url"], self.api.config["username"]) != (config["url"], config["username"])
             private_json(self.config_path, config)
@@ -560,8 +679,10 @@ class Bridge:
                 self.resume_playing = False
             self.account = {"signedIn": True, "url": config["url"], "username": config["username"]}
             self.changed_queue()
-            await self.start()
+            await self.start_player()
             return {"connected": True}
+
+    async def mutate(self, op, args):
         if op == "signout":
             await self.stop()
             self.config_path.unlink(missing_ok=True)
@@ -574,13 +695,8 @@ class Bridge:
             self.emit("engine", self.engine())
             self.changed_queue()
             return {"done": True}
-        if op == "engine.start":
-            await self.start()
-            return self.engine()
-        if op in ("engine.stop", "engine.restart"):
+        if op == "engine.stop":
             await self.stop()
-            if op == "engine.restart":
-                await self.start()
             return self.engine()
         if op == "bridge.quit":
             self.done.set()
@@ -595,40 +711,39 @@ class Bridge:
             for p in self.cache.glob("*/*.img"):
                 p.unlink(missing_ok=True)
             return {"done": True}
-        self.ready_api()
-        if op == "radio":
-            ident = text(args.get("trackId"))
-            seed = await self.api.song(ident)
-            try:
-                rows = (await self.api.request("getSimilarSongs2", id=ident, count=50)).get("similarSongs2", {}).get("song", [])
-            except Error as e:
-                if e.code not in ("api-error", "not-found"):
-                    raise
-                rows = []
-            if not rows:
-                rows = (await self.api.request("getRandomSongs", size=50)).get("randomSongs", {}).get("song", [])
-            self.items = [seed] + await self.api.items([r for r in rows if r["id"] != ident], art=False)
-            await self.load(0)
+        if self.status == "starting" and op == "transport" and args.get("action") in ("pause", "stop"):
+            self.resume_playing = False
+            if args["action"] == "stop":
+                self.stop_during_start = True
+                self.position = 0
+            self.save()
+            self.publish()
             return {"done": True}
+        self.ready_api()
         if op == "transport":
             action = choice(args.get("action"), ("play", "pause", "toggle", "next", "previous", "stop"))
             if action == "stop":
-                self.playing = False
-                self.loaded = False
+                self.cancel_load()
+                self.playing = self.loaded = self.buffering = False
                 self.position = 0
                 self.epoch += 1
                 await self.player.command("stop")
                 self.save()
                 self.publish()
             elif self.index < 0 and self.items and action in ("play", "toggle"):
-                await self.load(0)
+                self.begin_load(0)
             elif action in ("next", "previous"):
                 await self.advance(1 if action == "next" else -1)
             elif self.current:
-                paused = action == "pause" or (action == "toggle" and self.playing)
-                if not self.loaded:
+                paused = action == "pause" or (action == "toggle" and self.wants_playback)
+                if self.load_task:
+                    self.load_paused = paused
+                    await self.player.command("set_property", "pause", paused)
+                    self.save()
+                    self.publish()
+                elif not self.loaded:
                     if not paused:
-                        await self.load(self.index)
+                        self.begin_load(self.index)
                 else:
                     await self.player.command("set_property", "pause", paused)
                     self.playing = not paused
@@ -672,7 +787,7 @@ class Bridge:
         elif op in ("queue.remove", "queue.jump"):
             index = number(args.get("index"), 0, len(self.items) - 1, True)
             if op == "queue.jump":
-                await self.load(index)
+                self.begin_load(index)
                 return {"done": True}
             if index == self.index:
                 raise Error("playing")
@@ -700,7 +815,7 @@ class Bridge:
                 if req.get("op") == "ui.attach":
                     self.ui.add(writer)
                     result = {"attached": True}
-                elif req.get("op") in ("queue.add", "play"):
+                elif req.get("op") in IMPORT_OPS:
                     result = await self.dispatch(req["op"], req.get("args", {}), pending_imports=imports)
                 else:
                     result = await self.dispatch(req.get("op"), req.get("args", {}))
@@ -722,7 +837,7 @@ class Bridge:
                     self.write(writer, {"id": None, "ok": False, "error": "bad-json"})
                     continue
                 task = self.spawn(handle(req))
-                if isinstance(req, dict) and req.get("op") in ("queue.add", "play"):
+                if isinstance(req, dict) and req.get("op") in IMPORT_OPS:
                     imports.add(task)
                     task.add_done_callback(imports.discard)
                 requests.add(task)
@@ -754,6 +869,10 @@ class Bridge:
             for p in files[:-1000]:
                 p.unlink(missing_ok=True)
 
+    async def restore_session(self):
+        with contextlib.suppress(Error):
+            await self.start()
+
     async def run(self):
         self.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.runtime.chmod(0o700)
@@ -774,9 +893,7 @@ class Bridge:
             lease = self.spawn(self.lease())
             try:
                 if self.want_running:
-                    with contextlib.suppress(Error):
-                        async with self.lock:
-                            await self.start()
+                    self.spawn(self.restore_session())
                 await self.done.wait()
             finally:
                 server.close()
