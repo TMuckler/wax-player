@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.bridge import Bridge
-from backend.player import Player
+from backend.player import Player, check_stream_transport
 from backend.navidrome import Error, credentials, private_json
 
 
@@ -213,6 +214,22 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             reader.feed_eof()
             await reading
             await asyncio.gather(load, return_exceptions=True)
+
+    async def test_unsupported_runtime_stops_before_starting_playback(self):
+        for line in (b"libavformat 62.3.100", b"libavformat 63.1.101 (runtime 62.3.100)",
+                     b"libavformat 62.12.100 (runtime unknown)", b""):
+            with self.subTest(line=line), patch("backend.player.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=line)), patch(
+                    "backend.player.asyncio.create_subprocess_exec") as launch:
+                with self.assertRaisesRegex(Error, "mpv-redirect-support"):
+                    await Player(lambda event: None).start()
+                launch.assert_not_called()
+
+    def test_supported_runtime_including_build_version_mismatch(self):
+        for line in (b"   libavformat 62.12.100", b"libavformat 62.3.100 (runtime 62.12.100)"):
+            with self.subTest(line=line), patch("backend.player.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=line)):
+                check_stream_transport("/usr/bin/mpv")
 
     async def test_late_stream_completion_after_stop_is_ignored(self):
         entered, release = asyncio.Event(), asyncio.Event()

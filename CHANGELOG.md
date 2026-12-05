@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.6 — Block playback redirects
+
+- Authenticated streams stay on the configured Navidrome endpoint. Wax rejects playback redirects and checks that mpv uses FFmpeg 8.1 or newer before opening a stream.
+
 ## 2.3.5 — Queue navigation and session restore
 
 - Stop the previous track while loading artwork for a queue jump. A seek made during loading applies to the selected track.

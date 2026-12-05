@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -40,17 +42,22 @@ def wav_data(seconds=8):
 
 
 class Server:
-    def __init__(self):
+    def __init__(self, tls=None):
         self.calls = []
         self.fail_auth = False
         self.old_lyrics = False
         self.redirect = False
+        self.stream_redirect = None
         self.audio = wav_data()
         self.stream_gate = None
+        self.stream_ranges = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        if tls is not None:
+            self.server.socket = tls.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}/music"
+        scheme = "https" if tls is not None else "http"
+        self.url = f"{scheme}://127.0.0.1:{self.server.server_port}/music"
 
     def close(self):
         self.server.shutdown(); self.server.server_close(); self.thread.join()
@@ -76,6 +83,12 @@ class Server:
                 album = {"id": "al1", "name": "Album", "artist": "Artist", "artistId": "ar1", "song": [song(), song(SONG2)], "coverArt": "cover1"}
                 playlist = {"id": "pl1", "name": "My playlist", "entry": [song(), song(), song(SONG2)]}
                 if endpoint == "stream":
+                    fixture.stream_ranges.append(self.headers.get("Range", ""))
+                    if fixture.stream_redirect:
+                        self.send_response(fixture.stream_redirect)
+                        self.send_header("Location", "/music/rest/alternate")
+                        self.end_headers()
+                        return
                     if fixture.stream_gate and query["id"] == [SONG]:
                         fixture.stream_gate.wait(5)
                     data = fixture.audio
@@ -377,6 +390,73 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_playback_verifies_tls_certificates(self):
         self.assertTrue(await self.bridge.player.command("get_property", "tls-verify"))
+
+    async def test_playback_rejects_stream_redirects_and_recovers(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                self.server.stream_redirect = status
+                self.server.calls.clear()
+                with self.assertRaisesRegex(Error, "playback-error"):
+                    await self.bridge.dispatch("play", {"trackId": SONG})
+                endpoints = [name for name, _ in self.server.calls]
+                self.assertIn("stream", endpoints)
+                self.assertNotIn("alternate", endpoints)
+                self.assertFalse(self.bridge.buffering)
+                self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Stopped")
+        self.server.stream_redirect = None
+        await self.bridge.dispatch("play", {"trackId": SONG2})
+        await self.until(lambda: self.bridge.position > 0.1)
+
+    @unittest.skipUnless(Path("/usr/bin/openssl").exists(), "openssl is required for the TLS fixture")
+    async def test_verified_https_stream_plays_directly_and_rejects_redirect(self):
+        cert, key = self.root / "server.pem", self.root / "server.key"
+        subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server = Server(tls)
+        self.addAsyncCleanup(asyncio.to_thread, server.close)
+        bridge = self.bridge
+        with patch.dict(os.environ, CURL_CA_BUNDLE=str(cert), no_proxy="127.0.0.1", NO_PROXY="127.0.0.1"):
+            await bridge.dispatch("connection.save", {"url": server.url, "username": "test", "password": "test password"})
+            with self.assertRaisesRegex(Error, "playback-error"):
+                await bridge.dispatch("play", {"trackId": SONG})
+            self.assertFalse(server.stream_ranges)
+            bridge.player.extra_args += ("--tls-ca-file=" + str(cert),)
+            await bridge.dispatch("engine.restart", {})
+            await bridge.dispatch("play", {"trackId": SONG})
+            await self.until(lambda: bridge.position > 0.1)
+            server.stream_redirect = 302
+            server.calls.clear()
+            with self.assertRaisesRegex(Error, "playback-error"):
+                await bridge.dispatch("play", {"trackId": SONG2})
+            endpoints = [name for name, _ in server.calls]
+            self.assertIn("stream", endpoints)
+            self.assertNotIn("alternate", endpoints)
+
+    async def test_seek_range_request_also_rejects_redirect(self):
+        bridge = self.bridge
+        bridge.player.extra_args += ("--cache=no", "--demuxer-max-bytes=64KiB", "--demuxer-readahead-secs=0")
+        await bridge.dispatch("engine.restart", {})
+        self.server.audio = wav_data(120)
+        await bridge.dispatch("play", {"trackId": SONG})
+        await self.until(lambda: bridge.position > 0.1)
+        await bridge.dispatch("transport", {"action": "pause"})
+        self.server.stream_ranges.clear()
+        self.server.stream_redirect = 307
+        seek_finished = asyncio.Event()
+
+        def observe(event):
+            bridge.player_event(event)
+            if event.get("event") == "playback-restart" and self.server.stream_ranges:
+                seek_finished.set()
+
+        bridge.player.on_event = observe
+        await bridge.dispatch("seek", {"seconds": 100})
+        await asyncio.wait_for(seek_finished.wait(), 4)
+        self.assertRegex(self.server.stream_ranges[0], r"^bytes=[1-9]\d*-")
+        self.assertNotIn("alternate", [name for name, _ in self.server.calls])
 
     async def test_real_play_pause_seek_volume_and_eq(self):
         await self.bridge.dispatch("play", {"trackId": SONG})

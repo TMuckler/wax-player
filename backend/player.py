@@ -3,8 +3,28 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import socket
+import subprocess
 from .navidrome import Error
+
+
+def check_stream_transport(executable):
+    # mpv silently ignores unrecognized stream AVOptions. Check the runtime
+    # libavformat reported by this mpv, including a build/runtime mismatch.
+    try:
+        result = subprocess.run([executable, "--no-config", "--version"], capture_output=True, timeout=5)
+    except OSError:
+        raise Error("mpv-missing") from None
+    except subprocess.TimeoutExpired:
+        raise Error("mpv-redirect-support") from None
+    match = re.search(rb"^[ \t]*libavformat[ \t]+(\d+\.\d+\.\d+)(?: \(runtime (\d+\.\d+\.\d+)\))?[ \t]*$",
+                      result.stdout, re.MULTILINE)
+    if result.returncode or not match:
+        raise Error("mpv-redirect-support")
+    runtime = match[2] or match[1]
+    if tuple(map(int, runtime.split(b"."))) < (62, 12, 100):  # FFmpeg 8.1
+        raise Error("mpv-redirect-support")
 
 
 class Player:
@@ -26,6 +46,7 @@ class Player:
             if self.process.returncode is None and self.reader_task and not self.reader_task.done():
                 return
             await self.stop()
+        await asyncio.to_thread(check_stream_transport, self.executable)
         self.closing = False
         # mpv/FFmpeg fetch the stream independently of the API client.
         env = None
@@ -36,6 +57,7 @@ class Player:
             self.process = await asyncio.create_subprocess_exec(
                 self.executable, "--no-config", "--no-terminal", "--idle=yes", "--vid=no", "--audio-display=no",
                 "--input-default-bindings=no", "--input-vo-keyboard=no", "--ytdl=no", "--network-timeout=15", "--tls-verify=yes",
+                "--stream-lavf-o=max_redirects=0", "--demuxer-lavf-o=max_redirects=0", "--access-references=no",
                 "--input-ipc-client=fd://" + str(child.fileno()), *self.extra_args,
                 env=env, pass_fds=(child.fileno(),), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         except OSError:
@@ -102,7 +124,7 @@ class Player:
         events = asyncio.Queue()
         self.loading = events
         try:
-            reply = await self.command("loadfile", url, "replace", -1, {"start": str(position)})
+            reply = await self.command("loadfile", "lavf://" + url, "replace", -1, {"start": str(position)})
             # Older mpv releases return no entry ID from loadfile.
             ident = reply.get("playlist_entry_id") if isinstance(reply, dict) else None
             if ident is None:

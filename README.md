@@ -96,7 +96,7 @@ not promise gapless playback or crossfade.
 - Omarchy with its shell plugin system and Quickshell.
 - Python 3.11 or newer at `/usr/bin/python3`.
 - curl 8.4 or newer at `/usr/bin/curl` for bounded API and artwork transfers.
-- mpv 0.38 or newer at `/usr/bin/mpv`.
+- mpv 0.38 or newer at `/usr/bin/mpv`, using FFmpeg 8.1 or newer for playback redirect control.
 - `python-gobject` (PyGObject/GIO) for MPRIS/media keys. Playback still works
   without it, but system media controls will be unavailable.
 - A reachable Navidrome server and a Navidrome username/password.
@@ -247,7 +247,8 @@ but the token and salt together grant access and must be treated as a
 credential. They are reused until you reconnect with a password. Credentials
 are never placed in shell settings, UI artwork URLs, MPRIS metadata, or
 mpv command-line arguments. Stream credentials are sent privately to mpv
-over an inherited socket. TLS certificate verification remains enabled.
+over an inherited socket. Wax checks mpv’s runtime libavformat before playback,
+sets the stream redirect limit to zero, and verifies HTTPS certificates.
 
 ## Development and validation
 
