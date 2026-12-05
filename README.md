@@ -101,39 +101,41 @@ not promise gapless playback or crossfade.
   without it, but system media controls will be unavailable.
 - A reachable Navidrome server and a Navidrome username/password.
 
-On Omarchy, missing playback dependencies can be installed with:
-
-```bash
-omarchy pkg add curl mpv python-gobject
-```
-
 ## Installation
 
-For a fresh installation through Omarchy's plugin manager:
+The Omarchy Plugin Marketplace lists Wax Player 2.3.6 as maintainer-reviewed
+and directs users here for manual setup. The reviewed snapshot is
+[`ba8cb37`](https://github.com/TMuckler/wax-player/commit/ba8cb375f396ded9c1dde1c6447ff977d46a16f3).
+[Wax Player marketplace listing](https://omarchyplugins.com/plugin.html?id=local.wax.player)
+
+### Install with Omarchy
+
+Install the playback dependencies, then add and enable the plugin from the
+current upstream Git branch. Include `python-gobject` for desktop media controls.
 
 ```bash
-omarchy pkg add curl mpv python-gobject
+omarchy pkg add curl ffmpeg mpv python-gobject
 omarchy plugin add https://github.com/TMuckler/wax-player.git --enable
 ```
 
-The plugin manager clones and validates the repository; it does not install
-system dependencies or run `bin/install-local`. Update a git-managed install
-with `omarchy plugin update local.wax.player`.
+Open **Wax** in the bar and connect to your Navidrome server. To update this
+Git-managed installation later, run `omarchy plugin update local.wax.player`.
 
 ### Install from a checkout
 
-For development or migration from the earlier Navidrome fork, clone Wax
-Player and run the local installer:
+To install the exact reviewed version, install the dependencies above, then run
 
 ```bash
 git clone https://github.com/TMuckler/wax-player.git
 cd wax-player
+git switch --detach ba8cb375f396ded9c1dde1c6447ff977d46a16f3
 bin/install-local
 ```
 
-If you already have a checkout, run `bin/install-local` from that directory.
+For development or migration from the earlier Navidrome fork, you can also
+run `bin/install-local` from a checkout of the revision you want to use.
 
-The installer validates the source, copies only runtime files into
+The installer validates the source, copies the plugin and its documentation into
 `~/.config/omarchy/plugins/local.wax.player`, rescans plugins, and enables
 it. An existing installation is backed up before replacement. Run it again
 to install changes from this checkout; restart the shell if prompted about
@@ -154,7 +156,8 @@ Solfa plugin is unaffected.
 
 Open the panel and enter your server URL, username, and password. Include
 any reverse-proxy base path, such as `https://music.example.com/navidrome`.
-Use the final URL: the API client rejects redirects. HTTPS is required
+Use the final server URL. Wax rejects redirects for API requests, artwork,
+and audio streams, including requests made while seeking. HTTPS is required
 for network servers, including servers on your LAN. HTTP is allowed only
 for numeric loopback addresses, such as `http://127.0.0.1:4533` or
 `http://[::1]:4533`, for a server on this machine or a local tunnel.
@@ -212,14 +215,17 @@ other player.
 
 ## CLI and data
 
+Run these examples from the plugin directory. For a standard Omarchy install,
+first run `cd ~/.config/omarchy/plugins/local.wax.player`.
+
 ```bash
 bin/wax status
 bin/wax play-pause
 bin/wax volume +5
-bin/wax quit
 bin/wax call search '{"q":"Miles Davis","filter":"albums"}'
 bin/wax call playlist.create '{"title":"New playlist","trackIds":[]}'
 bin/wax call playlist.add '{"playlistId":"playlist:SERVER_ID","trackId":"SONG_ID"}'
+bin/wax quit
 ```
 
 `quit` exits both mpv and the background bridge, as does the panel's power
@@ -256,8 +262,8 @@ sets the stream redirect limit to zero, and verifies HTTPS certificates.
 tests/run-all.sh
 ```
 
-All checks run locally. Integration tests use an authenticated mock HTTP
-server, real mpv with null audio output, and a private D-Bus session. UI tests
+All checks run locally. Integration tests use local HTTP and HTTPS fixtures,
+real mpv with null audio output, and a private D-Bus session. UI tests
 use offscreen temporary Quickshell configurations. Optional UI/media tests
 report skips if their dependencies are unavailable. No GitHub Actions are
 used. A live Navidrome server is still needed to validate a particular
