@@ -11,7 +11,7 @@ import signal
 import time
 import urllib.parse
 
-from .navidrome import Client, Error, credentials, private_json, text
+from .navidrome import REQUEST_LIMIT, Client, Error, credentials, private_json, text, trim_cache
 from .player import Player
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +48,7 @@ class Bridge:
         self.config_path = Path(config or Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / PLUGIN_ID / "connection.json")
         self.state_path = Path(state or Path(os.environ.get("XDG_STATE_HOME", home / ".local/state")) / PLUGIN_ID / "session.json")
         self.cache = Path(cache or Path(os.environ.get("XDG_CACHE_HOME", home / ".cache")) / PLUGIN_ID)
+        self.request_slots = asyncio.Semaphore(REQUEST_LIMIT)
         self.api = None
         self.account = {"signedIn": False, "url": "", "username": ""}
         self.status = "stopped"
@@ -95,7 +96,7 @@ class Bridge:
         self.resume_playing = False
         try:
             config_data = json.loads(self.config_path.read_text())
-            self.api = Client(config_data, self.cache)
+            self.api = Client(config_data, self.cache, self.request_slots)
             self.account.update(url=self.api.config["url"], username=self.api.config["username"])
             saved = json.loads(self.state_path.read_text())
             identity = self.api.config["url"] + "\0" + self.api.config["username"]
@@ -185,9 +186,19 @@ class Bridge:
     def save(self):
         if not self.api:
             return
-        private_json(self.state_path, {"identity": self.api.config["url"] + "\0" + self.api.config["username"],
-                     "items": self.items, "index": self.index, "position": self.position, "playing": self.wants_playback,
-                     "volume": self.volume, "muted": self.muted, "repeat": self.repeat})
+        try:
+            private_json(self.state_path, {"identity": self.api.config["url"] + "\0" + self.api.config["username"],
+                         "items": self.items, "index": self.index, "position": self.position, "playing": self.wants_playback,
+                         "volume": self.volume, "muted": self.muted, "repeat": self.repeat})
+        except OSError:
+            # A full/unavailable state directory must not stop IPC or audio.
+            if not self.error:
+                self.error = "session-save-failed"
+                self.emit("engine", self.engine())
+        else:
+            if self.error == "session-save-failed":
+                self.error = ""
+                self.emit("engine", self.engine())
         self.saved_at = time.monotonic()
 
     def player_event(self, event):
@@ -357,9 +368,12 @@ class Bridge:
         thumb = track.get("thumb", "")
         if thumb and not thumb.startswith("file:"):
             return
-        if thumb and Path(urllib.parse.unquote(urllib.parse.urlsplit(thumb).path)).is_file():
-            return
-        track["thumb"] = await api.cover(track.get("coverId"))
+        try:
+            if thumb and Path(urllib.parse.unquote(urllib.parse.urlsplit(thumb).path)).is_file():
+                return
+            track["thumb"] = await api.cover(track.get("coverId"))
+        except (OSError, ValueError):
+            track["thumb"] = ""
 
     def cancel_load(self):
         if self.load_task is not None:
@@ -400,18 +414,19 @@ class Bridge:
             # Per-file start option avoids racing a seek against file-loaded.
             await self.player.load(api.url("stream", id=track["trackId"]), position)
             self.check_current_load()
-        except Error as e:
+        except Exception as e:
+            # Restore a consistent transport state for every failed load.
             self.check_current_load()
             # A rejected loadfile command can leave the previous song playing.
-            with contextlib.suppress(Error):
+            with contextlib.suppress(Error, OSError):
                 await self.player.command("stop")
             self.check_current_load()
             self.loaded = self.playing = self.buffering = False
-            self.error = e.code
+            self.error = e.code if isinstance(e, Error) else "playback-error"
             self.load_task = None
             self.changed_queue()
             self.emit("engine", self.engine())
-            raise
+            raise Error(self.error) from None
         finally:
             if self.load_task is asyncio.current_task():
                 self.load_task = None
@@ -665,7 +680,7 @@ class Bridge:
             config = self.api.config
         else:
             config = credentials(args.get("url"), args.get("username"), args.get("password"))
-        api = Client(config, self.cache)
+        api = Client(config, self.cache, self.request_slots)
         await api.request("ping")  # Failed sign-in leaves the old account intact.
         async with self.playback_change():
             if request != self.connection_request or generation != self.engine_generation or self.done.is_set():
@@ -708,8 +723,10 @@ class Bridge:
         if op == "eq.set":
             return await self.apply_eq(args)
         if op == "cache.clear":
-            for p in self.cache.glob("*/*.img"):
-                p.unlink(missing_ok=True)
+            try:
+                trim_cache(self.cache, keep=0)
+            except OSError:
+                raise Error("cache-clear-failed") from None
             return {"done": True}
         if self.status == "starting" and op == "transport" and args.get("action") in ("pause", "stop"):
             self.resume_playing = False
@@ -865,9 +882,8 @@ class Bridge:
             if seconds > 0 and not self.ui and time.monotonic() - self.ui_last > seconds:
                 self.done.set()
             # Bound artwork cache without deleting connection or library data.
-            files = sorted(self.cache.glob("*/*.img"), key=lambda p: p.stat().st_mtime)
-            for p in files[:-1000]:
-                p.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                trim_cache(self.cache, keep=1000)
 
     async def restore_session(self):
         with contextlib.suppress(Error):

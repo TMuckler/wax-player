@@ -1,6 +1,9 @@
 #!/usr/bin/python3
 """Validate, copy and enable this checkout as a local Omarchy plugin."""
+import contextlib
+import ctypes
 import datetime
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -17,28 +20,77 @@ plugins = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "om
 target = plugins / plugin_id
 omarchy = "/usr/bin/omarchy"
 shell = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "bin/omarchy-shell"
+state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+
+
+def refuse_link(path):
+    if path.is_symlink():
+        raise SystemExit(f"Cannot install through a symbolic link: {path}")
+
+
+def preserve_extras(previous, stage):
+    for entry in previous.iterdir():
+        dest = stage / entry.name
+        if dest.exists() or dest.is_symlink():
+            if not entry.is_symlink() and entry.is_dir() and dest.is_dir():
+                preserve_extras(entry, dest)
+        elif entry.is_symlink():
+            dest.symlink_to(entry.readlink())
+        elif entry.is_dir():
+            shutil.copytree(entry, dest, symlinks=True)
+        else:
+            shutil.copy2(entry, dest, follow_symlinks=False)
+
+
+def exchange(stage, target):
+    # Both trees are on the same filesystem. Linux swaps the two directory
+    # entries atomically, including when either tree contains symlinks.
+    libc = ctypes.CDLL(None, use_errno=True)
+    at_fdcwd, rename_exchange = -100, 2
+    if libc.renameat2(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(target), rename_exchange) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+
+@contextlib.contextmanager
+def install_lock():
+    refuse_link(plugins.parent)
+    refuse_link(plugins)
+    plugins.mkdir(parents=True, exist_ok=True)
+    fd = os.open(plugins, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 if not Path(omarchy).exists():
     raise SystemExit("Omarchy is required to install this plugin")
-if root == target.resolve():
-    raise SystemExit("Run this installer from the source checkout, not the installed copy")
 subprocess.run([omarchy, "plugin", "validate", str(root)], check=True)
-plugins.mkdir(parents=True, exist_ok=True)
-with tempfile.TemporaryDirectory(prefix="wax-install-") as tmp:
+with install_lock(), tempfile.TemporaryDirectory(dir=plugins, prefix=".wax-install-") as tmp:
+    backup_root = state_home / plugin_id / "install-backups"
+    for path in (target, backup_root.parent, backup_root, plugins.parent.parent / plugin_id):
+        refuse_link(path)
+    if root == target.resolve():
+        raise SystemExit("Run this installer from the source checkout, not the installed copy")
     stage = Path(tmp) / plugin_id
     stage.mkdir()
     for name in ("BarWidget.qml", "Panel.qml", "Service.qml", "manifest.json", "LICENSE", "README.md", "CHANGELOG.md"):
         shutil.copy2(root / name, stage / name)
     for name in ("backend", "bin", "lib", "views", "docs"):
         shutil.copytree(root / name, stage / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    subprocess.run([omarchy, "plugin", "validate", str(stage)], check=True)
     if target.exists():
-        backup_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / plugin_id / "install-backups"
         backup_root.mkdir(parents=True, exist_ok=True)
         backup = backup_root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        shutil.copytree(target, backup)
-        # Refresh only known runtime files; preserve unrelated local files.
+        shutil.copytree(target, backup, symlinks=True)
+        preserve_extras(backup, stage)
         print("Previous installation backed up to", backup)
-    shutil.copytree(stage, target, dirs_exist_ok=True)
+    subprocess.run([omarchy, "plugin", "validate", str(stage)], check=True)
+    if target.exists():
+        exchange(stage, target)
+    else:
+        stage.rename(target)
 # Stop the old fork before taking its final persisted queue snapshot.
 if (plugins / OLD_ID).exists():
     subprocess.run([omarchy, "plugin", "disable", OLD_ID], check=True)
@@ -46,7 +98,7 @@ if (plugins / OLD_ID).exists():
     active = subprocess.run(["/usr/bin/systemctl", "--user", "is-active", "--quiet", unit])
     if active.returncode == 0:
         subprocess.run(["/usr/bin/systemctl", "--user", "stop", unit], check=True)
-migration = migrate(plugins.parent.parent, Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")))
+migration = migrate(plugins.parent.parent, state_home)
 if migration == "invalid-connection":
     print("The old connection file is invalid and was left untouched. Connect to your server in Wax Player.")
 subprocess.run([str(shell), "shell", "rescanPlugins"], check=True)

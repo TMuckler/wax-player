@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.3 — Playback, network and upgrade fixes
+
+- Pause and Stop supersede an artist selection while its albums are loading. Artwork cache failures allow playback to continue without an image.
+- API and artwork requests share six transfer slots across account changes. The 15-second deadline includes waiting for a slot and receiving the response.
+- Checkout upgrades stage a complete replacement and preserve backup symlinks as links. Disabling Wax shortcuts affects only the bindings Wax registered.
+
 ## 2.3.2 — Interruptible playback
 
 - Pause or stop while mpv opens a stream, including during queue navigation and session restore. A delayed stream respects the latest transport command.

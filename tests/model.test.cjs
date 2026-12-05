@@ -92,34 +92,82 @@ test("expired requests", () => {
   deep(M.expired({ 1: { deadline: 5 }, 2: { deadline: 50 } }, 10), [1])
 })
 
-test("global keys: only the free ones, ours do not count as taken", () => {
-  const binds = JSON.stringify([
-    { modmask: 64, key: "m", description: "Someone else's" },
-    { modmask: 72, key: "N", description: "Wax Player: next song" }
-  ])
-  const free = M.freeKeys(binds).map((k) => k.keys)
-  assert.ok(!free.includes("SUPER + M"))
-  assert.ok(free.includes("SUPER + ALT + N"))
-  assert.equal(M.freeKeys("not json").length, 0)
+test("shortcuts preserve user bindings across setup, collisions, teardown and reload", () => {
+  const { spawnSync } = require("node:child_process")
+  const shell = "/opt/Wax Player/bin/omarchy-shell"
+  const user = { modmask: 64, key: "m", description: "Wax Player: open or close" }
+  const owned = { modmask: 72, key: "n" }
+  const lua = (binds, revision, owner = 1) => M.shortcutLua(binds && JSON.stringify(binds), shell, owner, revision)
+  const evaluate = (code) => "do\n" + code + "\nend"
+  const script = [
+    `local binds = {}
+     hl = { dsp = { exec_cmd = function(s) return s end } }
+     function hl.bind(key, cmd, opts)
+       local h = { key = key, command = cmd, active = true }
+       function h:set_enabled(on) self.active = on end
+       function h:is_enabled() return self.active end
+       table.insert(binds, h)
+       return h
+     end`,
+    evaluate(lua([user], 1)),
+    'assert(#binds == 4 and binds[1].key ~= "SUPER + M")',
+    `assert(binds[1].command == [['/opt/Wax Player/bin/omarchy-shell' local.wax.player playPause]])`,
+    'local nextKey = binds[2]; assert(nextKey.key == "SUPER + ALT + N")',
+    evaluate(lua([user, owned, owned], 2)),
+    'assert(not nextKey.active and #binds == 4)',
+    evaluate(lua(null, 3)),
+    'for _, h in ipairs(binds) do assert(not h.active) end',
+    evaluate(lua([user, owned], 1, 2)),
+    evaluate(lua(null, 4, 1)), // A late destructor from the previous service.
+    'assert(nextKey.active and #binds == 4)',
+    'nextKey.active = nil', // Handle expired when the compositor reloaded.
+    evaluate(lua([user, owned], 2, 2)), // Someone else now owns the chord.
+    'assert(#binds == 4)',
+    evaluate(lua([user], 3, 2)),
+    'assert(#binds == 5 and binds[5].active)'
+  ].join("\n")
+  const result = spawnSync("lua", ["-"], { input: script, encoding: "utf8" })
+  assert.equal(result.status, 0, result.error || result.stderr)
+  assert.equal(M.shortcutLua("not json", shell, 1, 1), "")
 })
 
-test("bind Lua unbinds first and calls the service over the shell's IPC", () => {
-  const lua = M.bindLua(M.GLOBAL_KEYS.slice(0, 2))
-  assert.match(lua, /pcall\(hl\.unbind, \[\[SUPER \+ M\]\]\); hl\.bind\(\[\[SUPER \+ M\]\], hl\.dsp\.exec_cmd\(\[\[\/usr\/share\/omarchy\/bin\/omarchy-shell shell toggle local\.wax\.player '\{\}'\]\]\)/)
-  assert.match(lua, /exec_cmd\(\[\[\/usr\/share\/omarchy\/bin\/omarchy-shell local\.wax\.player playPause\]\]\)/)
-  // every IPC method a key calls exists on the service's handler
+test("Hyprland keeps a user binding on the same chord enabled", { skip: !fs.existsSync("/usr/bin/Hyprland") }, () => {
+  const { spawnSync } = require("node:child_process")
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wax-binds-"))
+  try {
+    const config = path.join(dir, "hyprland.lua")
+    const key = "SUPER + M"
+    const apply = (rows, revision) =>
+      "do\n" + M.shortcutLua(rows && JSON.stringify(rows), "/usr/share/omarchy/bin/omarchy-shell", 1, revision) + "\nend"
+    fs.writeFileSync(config, [
+      apply([], 1),
+      `local wax = wax_player_shortcuts.handles["${key}"]; assert(wax:is_enabled())`,
+      `local user = hl.bind("${key}", hl.dsp.no_op(), { description = "Wax Player: open or close" })`,
+      apply([{ modmask: 64, key: "m" }, { modmask: 64, key: "m" }], 2),
+      "assert(user:is_enabled() and wax:is_enabled() == false)",
+      apply(null, 3),
+      "assert(user:is_enabled() and wax:is_enabled() == false)"
+    ].join("\n"))
+    const env = { ...process.env, HOME: dir, XDG_RUNTIME_DIR: dir, XDG_CONFIG_HOME: dir,
+      XDG_STATE_HOME: dir, XDG_CACHE_HOME: dir, XDG_DATA_HOME: dir }
+    for (const key of ["WAYLAND_DISPLAY", "DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"]) delete env[key]
+    const result = spawnSync("/usr/bin/Hyprland", ["--verify-config", "--config", config],
+      { env, cwd: dir, encoding: "utf8", timeout: 10000 })
+    assert.equal(result.status, 0, result.error || result.stdout + result.stderr)
+    assert.match(result.stdout + result.stderr, /config ok/i)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("shortcut targets use the shell's absolute path and existing IPC methods", () => {
   const svc = fs.readFileSync(path.join(__dirname, "..", "Service.qml"), "utf8")
-  for (const k of M.GLOBAL_KEYS) if (k.command !== "toggle") assert.match(svc, new RegExp("function " + k.command + "\\(\\): void"))
-  assert.equal(M.unbindLua(JSON.stringify([{ description: "Wax Player: like" }])), "pcall(hl.unbind, [[SUPER + ALT + L]]); ")
-})
-
-// M3: no bare program name goes through Hyprland's exec (a PATH lookup, sh -c).
-test("bind Lua always runs an absolute omarchy-shell, never a bare name", () => {
-  const withCustomBin = M.bindLua(M.GLOBAL_KEYS.slice(0, 1), "/opt/omarchy/bin/omarchy-shell")
-  assert.match(withCustomBin, /exec_cmd\(\[\[\/opt\/omarchy\/bin\/omarchy-shell /)
-  const withDefault = M.bindLua(M.GLOBAL_KEYS.slice(0, 1))
-  assert.match(withDefault, /exec_cmd\(\[\[\/usr\/share\/omarchy\/bin\/omarchy-shell /)
-  assert.doesNotMatch(withDefault, /exec_cmd\(\[\[omarchy-shell /, "never a bare name")
+  for (const k of M.GLOBAL_KEYS) {
+    assert.ok(svc.includes("function " + k.command + "(): void"))
+  }
+  const lua = M.shortcutLua("[]", "relative/bin", 1, 1)
+  assert.ok(lua.includes("/usr/share/omarchy/bin/omarchy-shell"))
+  assert.ok(!lua.includes("relative/bin"))
 })
 
 test("engine words and error words", () => {
@@ -321,11 +369,4 @@ test("stale-key/version restart fires once per tag, then holds off on the same t
   const tag2 = M.restartTag("true|/usr/bin/brave", "0.2.1")
   assert.equal(M.shouldRestartForStale(false, true, tag1, tag2), true, "a genuinely new version: restart once")
   assert.equal(M.shouldRestartForStale(false, false, tag1, tag2), false, "nothing stale: never restart")
-})
-
-
-test("Navidrome never takes or unbinds the original Solfa shortcuts", () => {
-  const upstream = JSON.stringify([{ modmask: 64, key: "M", description: "Solfa: open or close" }])
-  assert.ok(!M.freeKeys(upstream).some((k) => k.keys === "SUPER + M"))
-  assert.equal(M.unbindLua(upstream), "")
 })

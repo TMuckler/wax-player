@@ -322,6 +322,49 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.bridge.playing)
                 self.assertEqual(self.bridge.player.loads, [])
 
+    async def test_artist_lookup_cannot_resume_after_transport(self):
+        for action in ("pause", "stop"):
+            entered, finished = asyncio.Event(), asyncio.Event()
+
+            async def artist(endpoint, **params):
+                self.assertEqual((endpoint, params), ("getArtist", {"id": "ar1"}))
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    finished.set()
+
+            self.bridge.api.request = artist
+            play = asyncio.create_task(self.bridge.dispatch("play", {"playlistId": "artist:ar1", "shuffle": True}))
+            await asyncio.wait_for(entered.wait(), 1)
+            await self.bridge.dispatch("transport", {"action": action})
+            with self.assertRaisesRegex(Error, "superseded"):
+                await asyncio.wait_for(play, 1)
+            self.assertTrue(finished.is_set())
+            self.assertEqual(self.bridge.current["trackId"], "one")
+            self.assertFalse(self.bridge.player.loads)
+
+    async def test_artwork_io_failure_during_queue_jump_does_not_stall_playback(self):
+        self.bridge.api.cover = AsyncMock(side_effect=OSError("cache unavailable"))
+        await self.bridge.dispatch("queue.jump", {"index": 1})
+        self.assertTrue(self.bridge.loaded)
+        self.assertFalse(self.bridge.buffering)
+        self.assertEqual(self.bridge.current["thumb"], "")
+
+    async def test_unwritable_session_still_publishes_completed_playback(self):
+        self.bridge.state_path.mkdir()
+        await self.bridge.dispatch("queue.jump", {"index": 1})
+        self.assertTrue(self.bridge.playing)
+        self.assertFalse(self.bridge.buffering)
+        self.assertEqual(self.bridge.error, "session-save-failed")
+
+    async def test_stream_io_failure_clears_buffering_and_reports_stopped(self):
+        self.bridge.player.load = AsyncMock(side_effect=OSError("IPC closed"))
+        with self.assertRaisesRegex(Error, "playback-error"):
+            await self.bridge.dispatch("queue.jump", {"index": 1})
+        self.assertEqual(self.bridge.snapshot()["playbackStatus"], "Stopped")
+        self.assertFalse(self.bridge.buffering)
+
     async def test_import_cannot_commit_to_a_different_account(self):
         entered, release = asyncio.Event(), asyncio.Event()
         async def delayed(ident):

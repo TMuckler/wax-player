@@ -1,14 +1,17 @@
 """Navidrome/OpenSubsonic client. No credentials are exposed in UI models."""
 import asyncio
+import contextlib
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import secrets
-import urllib.error
+import stat
+import subprocess
+import tempfile
+import time
 import urllib.parse
-import urllib.request
 
 
 class Error(Exception):
@@ -48,14 +51,15 @@ def base_url(value):
 def private_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".part")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        os.fchmod(f.fileno(), 0o600)
-        json.dump(data, f)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def credentials(url, username, password):
@@ -64,21 +68,52 @@ def credentials(url, username, password):
             "token": hashlib.md5((text(password, 4096) + salt).encode()).hexdigest()}
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Never forward bearer-equivalent query credentials to another endpoint.
-        raise Error("server-redirect")
+@contextlib.contextmanager
+def cache_directory(name, parent=None, create=False):
+    if create:
+        if parent is None:
+            Path(name).parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def trim_cache(root, keep):
+    # Pin both directory levels so replacement links cannot redirect cleanup.
+    with contextlib.suppress(FileNotFoundError, NotADirectoryError), cache_directory(root) as cache:
+        images = []
+        for account in os.listdir(cache):
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError), cache_directory(account, cache) as folder:
+                for name in os.listdir(folder):
+                    if name.endswith(".img"):
+                        with contextlib.suppress(FileNotFoundError):
+                            info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                            if stat.S_ISREG(info.st_mode):
+                                images.append((info.st_mtime_ns, account, name))
+        for _, account, name in sorted(images)[:max(0, len(images) - keep)]:
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError), cache_directory(account, cache) as folder:
+                os.unlink(name, dir_fd=folder)
+
+
+REQUEST_TIMEOUT = 15
+REQUEST_LIMIT = 6
+API_BYTES = 32 * 1024 * 1024
+ART_BYTES = 8 * 1024 * 1024
 
 
 class Client:
-    def __init__(self, config, cache):
+    def __init__(self, config, cache, slots=None):
         self.config = dict(config)
         self.config["url"] = base_url(config["url"])
         self.direct_http = urllib.parse.urlsplit(self.config["url"]).scheme == "http"
         for key in ("username", "salt", "token"):
             text(config[key])
         self.cache = Path(cache) / hashlib.sha256((config["url"] + "\0" + config["username"]).encode()).hexdigest()[:20]
-        self.slots = asyncio.Semaphore(6)
+        self.slots = slots if slots is not None else asyncio.Semaphore(REQUEST_LIMIT)
         self.art_tasks = {}
 
     def url(self, endpoint, **params):
@@ -87,58 +122,120 @@ class Client:
         q.update(params)
         return self.config["url"] + "/rest/" + endpoint + ".view?" + urllib.parse.urlencode(q, doseq=True)
 
-    def _get(self, endpoint, params, binary):
+    def _get(self, endpoint, params, binary, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Error("timeout")
+        limit = ART_BYTES if binary else API_BYTES
+        # The URL (including the token) goes through stdin. curl's total timer
+        # covers DNS, headers and the body, including a continuously slow peer.
+        command = ["/usr/bin/curl", "--disable", "--silent", "--globoff", "--proto", "=http,https",
+                   "--max-time", str(remaining), "--max-filesize", str(limit),
+                   "--user-agent", "Wax-Player/2", "--write-out", "%{stderr}%{http_code} %{content_type}",
+                   "--variable", "wax_url@-", "--expand-url", "{{wax_url}}"]
+        if self.direct_http:
+            command.extend(["--noproxy", "*"])
         try:
-            req = urllib.request.Request(self.url(endpoint, **params), headers={"User-Agent": "Wax-Player/2"})
-            handlers = [NoRedirect]
-            if self.direct_http:
-                handlers.append(urllib.request.ProxyHandler({}))
-            with urllib.request.build_opener(*handlers).open(req, timeout=15) as r:
-                data = r.read((8 if binary else 32) * 1024 * 1024 + 1)
-                if len(data) > (8 if binary else 32) * 1024 * 1024:
-                    raise Error("response-too-large")
-                if binary:
-                    if not r.headers.get_content_type().startswith("image/"):
-                        raise Error("art-failed")
-                    return data
-            result = json.loads(data)["subsonic-response"]
-            if result.get("status") != "ok":
-                code = result.get("error", {}).get("code")
+            result = subprocess.run(command, input=self.url(endpoint, **params).encode(),
+                                   capture_output=True, timeout=remaining)
+            if result.returncode == 28:
+                raise Error("timeout")
+            if result.returncode == 63:
+                raise Error("response-too-large")
+            if result.returncode:
+                raise Error("server-unreachable")
+            status, _, mime = result.stderr.partition(b" ")
+            status = int(status)
+            if 300 <= status < 400:
+                raise Error("server-redirect")
+            if status in (401, 403):
+                raise Error("auth-failed")
+            if not 200 <= status < 300:
+                raise Error("http-" + str(status))
+            if binary:
+                if not mime.lower().startswith(b"image/"):
+                    raise Error("art-failed")
+                return result.stdout
+            response = json.loads(result.stdout)["subsonic-response"]
+            if response.get("status") != "ok":
+                code = response.get("error", {}).get("code")
                 raise Error({40: "auth-failed", 41: "auth-failed", 50: "forbidden", 70: "not-found"}.get(code, "api-error"))
-            return result
-        except urllib.error.HTTPError as e:
-            raise Error("auth-failed" if e.code in (401, 403) else "http-" + str(e.code)) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+            return response
+        except subprocess.TimeoutExpired:
+            # subprocess.run kills and reaps the transfer before returning.
+            raise Error("timeout") from None
+        except OSError:
             raise Error("server-unreachable") from None
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise Error("invalid-response") from None
 
+    async def transfer(self, endpoint, params, binary=False):
+        deadline = time.monotonic() + REQUEST_TIMEOUT
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                await self.slots.acquire()
+                try:
+                    worker = asyncio.get_running_loop().run_in_executor(
+                        None, self._get, endpoint, params, binary, deadline)
+                except BaseException:
+                    self.slots.release()
+                    raise
+
+                def finished(future):
+                    self.slots.release()
+                    if not future.cancelled():
+                        future.exception()  # Retrieve errors even after caller cancellation.
+
+                worker.add_done_callback(finished)
+                await asyncio.wait((worker,))  # Caller cancellation leaves the worker and its slot intact.
+                return worker.result()
+        except TimeoutError:
+            raise Error("timeout") from None
+
     async def request(self, endpoint, **params):
-        async with self.slots:
-            return await asyncio.to_thread(self._get, endpoint, params, False)
+        return await self.transfer(endpoint, params)
+
+    async def fetch_cover(self, path, cover_id):
+        try:
+            with cache_directory(self.cache.parent, create=True) as cache, cache_directory(self.cache.name, cache, create=True) as folder:
+                with contextlib.suppress(FileNotFoundError):
+                    if stat.S_ISREG(os.stat(path.name, dir_fd=folder, follow_symlinks=False).st_mode):
+                        return path.as_uri()
+            data = await self.transfer("getCoverArt", {"id": cover_id, "size": 320}, binary=True)
+            # Open fresh directory handles after the network wait. Never publish
+            # partial bytes, even if multiple clients share the same cache.
+            with cache_directory(self.cache.parent) as cache, cache_directory(self.cache.name, cache) as folder:
+                tmp = secrets.token_hex(16) + ".tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+                try:
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(data)
+                    os.replace(tmp, path.name, src_dir_fd=folder, dst_dir_fd=folder)
+                finally:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(tmp, dir_fd=folder)
+            return path.as_uri()
+        except (Error, OSError, ValueError):
+            return ""
 
     async def cover(self, cover_id):
         if not cover_id:
             return ""
         key = hashlib.sha256(str(cover_id).encode()).hexdigest()
-        path = self.cache / (key + ".img")
-        if path.exists():
-            return path.as_uri()
-        async def fetch():
-            try:
-                async with self.slots:
-                    data = await asyncio.to_thread(self._get, "getCoverArt", {"id": cover_id, "size": 320}, True)
-                self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-                path.write_bytes(data)
-                path.chmod(0o600)
-                return path.as_uri()
-            except Error:
-                return ""
         if key not in self.art_tasks:
-            task = asyncio.create_task(fetch())
-            self.art_tasks[key] = task
-            task.add_done_callback(lambda _: self.art_tasks.pop(key, None))
-        return await asyncio.shield(self.art_tasks[key])
+            task = asyncio.create_task(self.fetch_cover(self.cache / (key + ".img"), cover_id))
+            self.art_tasks[key] = (task, 0)
+        task, waiters = self.art_tasks[key]
+        self.art_tasks[key] = (task, waiters + 1)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            _, waiters = self.art_tasks[key]
+            if waiters == 1:
+                del self.art_tasks[key]
+                task.cancel()
+            else:
+                self.art_tasks[key] = (task, waiters - 1)
 
     async def item(self, raw, kind="song", art=True):
         ident = str(raw["id"])

@@ -1,6 +1,7 @@
 """Hermetic API + real mpv tests. No user server, speakers, or desktop changes."""
 import asyncio
 import base64
+import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.bridge import Bridge
-from backend.navidrome import Client, Error, base_url, credentials
+from backend.navidrome import Client, Error, base_url, credentials, trim_cache
 from backend.player import Player
 
 SONG = "b2a946dc-414d-45ef-986e-429b90d28115"
@@ -157,6 +158,111 @@ class NavidromeTests(unittest.IsolatedAsyncioTestCase):
         self.server.fail_auth = False; self.server.redirect = True
         with self.assertRaisesRegex(Error, "server-redirect"):
             await self.client.request("ping")
+
+    async def test_unwritable_cache_falls_back_to_track_without_art(self):
+        self.client.cache.parent.mkdir()
+        self.client.cache.write_text("directory unavailable")
+        item = await self.client.song(SONG)
+        self.assertEqual(item["trackId"], SONG)
+        self.assertEqual(item["thumb"], "")
+        self.assertFalse(self.client.art_tasks)
+
+    async def test_cache_operations_leave_linked_directories_alone(self):
+        outside = self.root / "other"
+        outside.mkdir()
+        image = outside / "other.img"
+        image.write_bytes(b"keep")
+        self.client.cache.parent.mkdir()
+        self.client.cache.symlink_to(outside)
+        self.assertEqual(await self.client.cover("cover1"), "")
+        trim_cache(self.client.cache.parent, keep=0)
+        self.assertEqual(list(outside.iterdir()), [image])
+        self.assertEqual(image.read_bytes(), b"keep")
+
+    async def test_cancelled_requests_keep_shared_capacity_until_workers_exit(self):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        slots = asyncio.Semaphore(1)
+        first = Client(self.client.config, self.root, slots)
+        second = Client(self.client.config, self.root, slots)
+        calls = []
+
+        def held(endpoint, params, binary, deadline):
+            calls.append(endpoint)
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(3)
+            raise Error("server-unreachable")
+
+        for client in (first, second):
+            client._get = held
+        request = asyncio.create_task(first.cover("held-art"))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            with patch("backend.navidrome.REQUEST_TIMEOUT", 0.15):
+                with self.assertRaisesRegex(Error, "timeout"):
+                    await second.request("ping")
+            self.assertEqual(calls, ["getCoverArt"])
+        finally:
+            release.set()
+        with self.assertRaisesRegex(Error, "server-unreachable"):
+            await asyncio.wait_for(second.request("ping"), 1)
+        self.assertEqual(calls, ["getCoverArt", "ping"])
+
+    async def test_unknown_length_response_is_bounded(self):
+        async def oversized(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + b" " * 2048)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(oversized, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            client = Client(dict(self.client.config, url=f"http://127.0.0.1:{port}"), self.root)
+            with patch("backend.navidrome.API_BYTES", 1024):
+                with self.assertRaisesRegex(Error, "response-too-large"):
+                    await client.request("ping")
+
+    async def test_deadline_includes_slow_headers_and_trickling_body(self):
+        for headers in (False, True):
+            closed = asyncio.Event()
+            arrived = asyncio.Event()
+
+            async def slow(reader, writer):
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    arrived.set()
+                    writer.write(b"HTTP/1.1 200 OK\r\n")
+                    if not headers:
+                        writer.write(b"Content-Type: application/json\r\n\r\n")
+                    while True:
+                        writer.write(b"X-Test: waiting\r\n" if headers else b" ")
+                        await writer.drain()
+                        await asyncio.sleep(0.03)
+                except (OSError, asyncio.IncompleteReadError):
+                    pass
+                finally:
+                    writer.close()
+                    with contextlib.suppress(OSError):
+                        await writer.wait_closed()
+                    closed.set()
+
+            server = await asyncio.start_server(slow, "127.0.0.1", 0)
+            async with server:
+                port = server.sockets[0].getsockname()[1]
+                client = Client(dict(self.client.config, url=f"http://127.0.0.1:{port}"), self.root)
+                with patch("backend.navidrome.REQUEST_TIMEOUT", 0.3):
+                    with self.assertRaisesRegex(Error, "timeout"):
+                        await asyncio.wait_for(client.request("ping"), 1.5)
+                self.assertTrue(arrived.is_set())
+                await asyncio.wait_for(closed.wait(), 1)
+                await asyncio.wait_for(client.slots.acquire(), 1)
+                client.slots.release()
 
     async def test_browse_search_and_library(self):
         results = await self.client.search("playlist", "playlists")

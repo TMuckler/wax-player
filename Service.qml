@@ -485,15 +485,7 @@ Item {
     } else if (item.playlistId) {
       root.request("play", { playlistId: item.playlistId }, cb)
     } else if (item.kind === "artist" && item.browseId) {
-      root.request("browse", { id: item.browseId }, function (r) {
-        if (r.ok && r.data && (r.data.shuffle || r.data.radio)) {
-          var s = r.data.shuffle || r.data.radio
-          var args = { playlistId: s.playlistId, shuffle: true }
-          if (s.trackId) args.trackId = s.trackId
-          if (s.params) args.params = s.params
-          root.request("play", args, cb)
-        } else if (cb) cb({ ok: false, error: r.error || "not-found" })
-      })
+      root.request("play", { playlistId: item.browseId, shuffle: true }, cb)
     }
   }
 
@@ -745,46 +737,34 @@ Item {
     return p ? (p + "/bin/omarchy-shell") : "/usr/share/omarchy/bin/omarchy-shell"
   }
   readonly property bool wantKeys: root.setting("globalKeys", true)
-  property bool keysRegistered: false
-  property string lastBindsJson: ""
+  readonly property double shortcutOwner: Date.now() * 1000 + Math.floor(Math.random() * 1000)
+  property int shortcutRevision: 0
+  property bool shortcutsApplied: false
   onWantKeysChanged: root.syncKeys()
+  onSettingsLoadedChanged: if (root.settingsLoaded) keysTimer.restart()
 
-  // The plugin can be removed or disabled without warning (Omarchy just
-  // destroys this Item): unbind Wax's own keys so they are not left
-  // dangling in Hyprland's config. This is the only cleanup done here — the
-  // engine and the bridge itself outlive a shell restart on purpose; the
-  // bridge's own orphan lease is what closes them once nothing reconnects.
-  Component.onDestruction: {
-    if (root.keysRegistered && root.lastBindsJson) {
-      var off = Model.unbindLua(root.lastBindsJson)
-      if (off) Quickshell.execDetached(["/usr/bin/hyprctl", "eval", off])
+  function applyKeys(binds) {
+    var lua = Model.shortcutLua(binds, root.omarchyShellBin, root.shortcutOwner, ++root.shortcutRevision)
+    if (lua) {
+      root.shortcutsApplied = true
+      Quickshell.execDetached(["/usr/bin/hyprctl", "eval", lua])
     }
   }
+
+  Component.onDestruction: if (root.shortcutsApplied) root.applyKeys(null)
 
   Process {
     id: bindsProc
     command: ["/usr/bin/hyprctl", "-j", "binds"]
-    property bool registering: true
     stdout: StdioCollector {
-      onStreamFinished: {
-        root.lastBindsJson = text
-        if (bindsProc.registering) {
-          var lua = Model.bindLua(Model.freeKeys(text), root.omarchyShellBin)
-          if (lua) Quickshell.execDetached(["/usr/bin/hyprctl", "eval", lua])
-          root.keysRegistered = true
-        } else {
-          var off = Model.unbindLua(text)
-          if (off) Quickshell.execDetached(["/usr/bin/hyprctl", "eval", off])
-          root.keysRegistered = false
-        }
-      }
+      onStreamFinished: if (root.wantKeys) root.applyKeys(text)
     }
   }
 
   function syncKeys() {
-    if (bindsProc.running) return
-    bindsProc.registering = root.wantKeys
-    if (root.wantKeys || root.keysRegistered) bindsProc.running = true
+    if (!root.settingsLoaded) return
+    if (!root.wantKeys) root.applyKeys(null)
+    else if (!bindsProc.running) bindsProc.running = true
   }
 
   Timer {
@@ -796,7 +776,7 @@ Item {
   Connections {
     target: Hyprland
     function onRawEvent(event) {
-      if (event.name === "configreloaded") { root.keysRegistered = false; keysTimer.restart() }
+      if (event.name === "configreloaded") keysTimer.restart()
     }
   }
 

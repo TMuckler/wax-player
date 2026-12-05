@@ -16,9 +16,10 @@ ShellRoot {
     property int launches: 0
     property int stops: 0
     property var calls: []
+    property var lastArgs: ({})
     function startBridgeUnit() { launches++ }
     function stopBridgeUnit() { stops++ }
-    function request(op, args, cb, timeoutMs) { calls.push(op); return 1 }
+    function request(op, args, cb, timeoutMs) { calls.push(op); lastArgs = args; return 1 }
     function syncKeys() {}
   }
   TestCase {
@@ -26,6 +27,10 @@ ShellRoot {
     name: "PowerOff"
     when: false
     function checkOff() {
+      service.playItem({ kind: "artist", browseId: "artist:ar1" })
+      compare(service.calls[service.calls.length - 1], "play", "Artist selection must start a cancellable play request immediately")
+      compare(service.lastArgs.playlistId, "artist:ar1")
+      verify(service.lastArgs.shuffle)
       service.adoptSettings({ globalKeys: false, poweredOff: true })
       verify(service.closed)
       service.startBridge()

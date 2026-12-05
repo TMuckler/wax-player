@@ -95,6 +95,7 @@ not promise gapless playback or crossfade.
 
 - Omarchy with its shell plugin system and Quickshell.
 - Python 3.11 or newer at `/usr/bin/python3`.
+- curl 8.4 or newer at `/usr/bin/curl` for bounded API and artwork transfers.
 - mpv 0.38 or newer at `/usr/bin/mpv`.
 - `python-gobject` (PyGObject/GIO) for MPRIS/media keys. Playback still works
   without it, but system media controls will be unavailable.
@@ -103,7 +104,7 @@ not promise gapless playback or crossfade.
 On Omarchy, missing playback dependencies can be installed with:
 
 ```bash
-omarchy pkg add mpv python-gobject
+omarchy pkg add curl mpv python-gobject
 ```
 
 ## Installation
@@ -111,7 +112,7 @@ omarchy pkg add mpv python-gobject
 For a fresh installation through Omarchy's plugin manager:
 
 ```bash
-omarchy pkg add mpv python-gobject
+omarchy pkg add curl mpv python-gobject
 omarchy plugin add https://github.com/TMuckler/wax-player.git --enable
 ```
 
@@ -185,7 +186,11 @@ explicitly disconnect.
 
 ## Keys
 
-Global shortcuts are registered only when free:
+Wax registers global shortcuts on free chords. After upgrading from 2.3.2 or
+earlier, an existing runtime shortcut can persist until Hyprland's next config
+reload. Once reloaded, Wax manages its shortcuts individually.
+
+The defaults are
 
 - Super+M: panel
 - Super+Alt+M: play/pause
