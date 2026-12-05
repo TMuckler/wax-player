@@ -500,6 +500,19 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.dispatch("queue.jump", {"index": 0})
         self.bridge.api.cover.assert_awaited_once_with("cover")
 
+    async def test_signout_session_cleanup_failure_leaves_account_signed_out(self):
+        bridge = self.bridge
+        bridge.state_path.mkdir()
+        with self.assertRaisesRegex(Error, "session-delete-failed"):
+            await bridge.dispatch("signout", {})
+        self.assertFalse(bridge.config_path.exists())
+        self.assertFalse(bridge.account["signedIn"])
+        self.assertIsNone(bridge.api)
+        self.assertEqual(bridge.items, [])
+        self.assertEqual((await bridge.dispatch("engine.start", {}))["status"], "unconfigured")
+        bridge.state_path.rmdir()
+        await bridge.dispatch("signout", {})
+
     async def test_seeked_reports_clamped_position(self):
         self.bridge.duration = 120
         signals = []

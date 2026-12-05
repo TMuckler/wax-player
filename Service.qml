@@ -572,7 +572,7 @@ Item {
   }
   function accountSignOut(cb) {
     root.request("signout", {}, function (r) {
-      if (r.ok) root.accountDetails = { name: "", email: "", avatar: "" }
+      if (r.ok || r.error === "session-delete-failed") root.accountDetails = { name: "", email: "", avatar: "" }
       if (cb) cb(r)
     }, 30000)
   }

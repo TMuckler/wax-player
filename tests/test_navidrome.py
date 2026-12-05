@@ -564,6 +564,71 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
             await other.stop()
             await asyncio.gather(*other.tasks, return_exceptions=True)
 
+    async def test_repeated_engine_stop_preserves_playing_session(self):
+        bridge = self.bridge
+        await bridge.dispatch("play", {"trackId": SONG})
+        for _ in range(2):
+            await bridge.dispatch("engine.stop", {})
+            self.assertTrue(json.loads(bridge.state_path.read_text())["playing"])
+        await bridge.dispatch("engine.restart", {})
+        self.assertTrue(bridge.playing)
+        self.assertFalse(await bridge.player.command("get_property", "pause"))
+
+    async def test_seek_targets_new_track_during_queue_jump(self):
+        bridge = self.bridge
+        await bridge.dispatch("play", {"playlistId": "album:al1"})
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_cover(ident):
+            entered.set()
+            await release.wait()
+            return ""
+
+        bridge.items[1]["thumb"] = ""
+        bridge.api.cover = slow_cover
+        jump = asyncio.create_task(bridge.dispatch("queue.jump", {"index": 1}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            seek = asyncio.create_task(bridge.dispatch("seek", {"seconds": 4}))
+            await bridge.dispatch("transport", {"action": "pause"})
+            self.assertTrue(await bridge.player.command("get_property", "idle-active"))
+        finally:
+            release.set()
+            await jump
+        await seek
+        self.assertEqual(bridge.current["trackId"], SONG2)
+        self.assertAlmostEqual(await bridge.player.command("get_property", "time-pos"), 4, delta=0.2)
+
+    async def test_stopping_slow_stream_discards_its_waiting_seek(self):
+        bridge = self.bridge
+        play = await self.start_delayed_stream()
+        seek = asyncio.create_task(bridge.dispatch("seek", {"seconds": 6}))
+        await asyncio.sleep(0)
+        try:
+            self.assertFalse(seek.done())
+            await asyncio.wait_for(bridge.dispatch("transport", {"action": "stop"}), 1)
+            for pending in (play, seek):
+                with self.assertRaisesRegex(Error, "superseded"):
+                    await asyncio.wait_for(pending, 1)
+            await bridge.dispatch("play", {"trackId": SONG2})
+            self.assertLess(await bridge.player.command("get_property", "time-pos"), 1)
+        finally:
+            self.server.stream_gate.set()
+            await asyncio.gather(play, seek, return_exceptions=True)
+
+    async def test_failed_credentials_write_preserves_playback(self):
+        bridge = self.bridge
+        await bridge.dispatch("play", {"trackId": SONG})
+        original = bridge.config_path.read_bytes()
+        process = bridge.player.process
+        with patch.object(Path, "replace", autospec=True, side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(Error, "connection-save-failed"):
+                await bridge.dispatch("connection.save", {
+                    "url": self.server.url, "username": "test", "password": "test password"})
+        self.assertEqual(bridge.config_path.read_bytes(), original)
+        self.assertIsNone(process.returncode)
+        self.assertTrue(bridge.playing)
+
     async def test_failed_account_change_preserves_existing_connection(self):
         with self.assertRaisesRegex(Error, "auth-failed"):
             await self.bridge.dispatch("connection.save", {"url": self.server.url, "username": "test", "password": "wrong"})

@@ -139,7 +139,7 @@ def main(argv):
         eng, acc, pl = hello.get("engine", {}), hello.get("account", {}), hello.get("player", {})
         who = "signed in" if acc.get("signedIn") else "signed out"
         song = (pl.get("title") or "nothing") + (" — " + ", ".join(a.get("name", "") for a in pl.get("artists", [])) if pl.get("artists") else "")
-        state = "playing" if pl.get("playing") else "paused"
+        state = pl.get("playbackStatus", "Stopped").lower()
         print(f"engine {eng.get('status')} · {who} · {state}: {song}")
     elif cmd == "call" and rest:
         args = json.loads(rest[1]) if len(rest) > 1 else {}

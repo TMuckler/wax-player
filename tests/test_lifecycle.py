@@ -35,6 +35,7 @@ class LifecycleTests(unittest.TestCase):
                 status = subprocess.run([sys.executable, str(ROOT / "bin/wax"), "status"], env=env, capture_output=True, text=True, timeout=5)
                 self.assertEqual(status.returncode, 0, status.stderr)
                 self.assertIn("signed out", status.stdout)
+                self.assertIn("stopped: nothing", status.stdout)
                 quit_reply = subprocess.run([sys.executable, str(ROOT / "bin/wax"), "quit"], env=env, capture_output=True, text=True, timeout=5)
                 self.assertEqual(quit_reply.returncode, 0, quit_reply.stderr)
                 stdout, stderr = proc.communicate(timeout=5)

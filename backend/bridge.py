@@ -187,9 +187,10 @@ class Bridge:
     def save(self):
         if not self.api:
             return
+        playing = self.wants_playback if self.status == "ready" else self.resume_playing
         try:
             private_json(self.state_path, {"identity": self.api.config["url"] + "\0" + self.api.config["username"],
-                         "items": self.items, "index": self.index, "position": self.position, "playing": self.wants_playback,
+                         "items": self.items, "index": self.index, "position": self.position, "playing": playing,
                          "volume": self.volume, "muted": self.muted, "repeat": self.repeat})
         except OSError:
             # A full/unavailable state directory must not stop IPC or audio.
@@ -358,7 +359,8 @@ class Bridge:
 
     async def stop(self):
         self.engine_generation += 1
-        self.resume_playing = self.wants_playback
+        if self.status == "ready":
+            self.resume_playing = self.wants_playback
         self.save()
         self.cancel_load()
         self.epoch += 1
@@ -412,6 +414,9 @@ class Bridge:
     async def open_stream(self, api, track, position, cover_checked):
         try:
             if not cover_checked:
+                # Release the previous file before waiting for the new track's art.
+                await self.player.command("stop")
+                self.check_current_load()
                 await self.ensure_cover(api, track)
                 self.check_current_load()
             await self.player.command("set_property", "pause", self.requested_pause)
@@ -446,7 +451,10 @@ class Bridge:
         if not self.items:
             return
         if direction < 0 and self.position > 5 and not eof:
-            await self.player.command("seek", 0, "absolute+exact")
+            if self.loaded:
+                await self.player.command("seek", 0, "absolute+exact")
+            else:
+                self.begin_load(self.index, paused=not self.wants_playback)
             return
         index = self.index + direction
         if self.repeat == "ALL":
@@ -534,6 +542,8 @@ class Bridge:
                 self.selection_task.cancel()
         if op == "connection.save":
             return await self.connect(args)
+        if op == "seek":
+            return await self.seek(args)
         if op in ("engine.start", "engine.restart"):
             return await self.start(restart=op == "engine.restart")
         if op in IMPORT_OPS:
@@ -543,6 +553,27 @@ class Bridge:
                 return await self.library_mutate(op, args)
         async with self.playback_change():
             return await self.mutate(op, args)
+
+    async def seek(self, args):
+        value = number(args.get("seconds"), 0, 864000)
+        epoch = self.epoch
+        # A desktop SetPosition names a specific playback occurrence.
+        if args.get("epoch", epoch) != epoch:
+            return {"done": True}
+        if self.load_task is not None:
+            # Other controls can supersede the load while the seek waits for its file.
+            await self.wait_playback_task(asyncio.shield(self.load_task))
+        async with self.lock:
+            if epoch != self.epoch:
+                if "epoch" in args:
+                    return {"done": True}
+                raise Error("superseded")
+            self.ready_api()
+            value = min(value, self.duration) if self.duration else value
+            await self.player.command("seek", value, "absolute+exact")
+            if self.mpris:
+                self.mpris.seeked(value)
+            return {"done": True}
 
     def ready_api(self):
         if not self.api or not self.account["signedIn"]:
@@ -690,12 +721,16 @@ class Bridge:
         async with self.playback_change():
             if request != self.connection_request or generation != self.engine_generation or self.done.is_set():
                 raise Error("superseded")
-            await self.stop()
             changed = not self.api or (self.api.config["url"], self.api.config["username"]) != (config["url"], config["username"])
-            private_json(self.config_path, config)
+            try:
+                private_json(self.config_path, config)
+            except OSError:
+                raise Error("connection-save-failed") from None
+            await self.stop()
             self.api = api
             if changed:
                 self.items, self.index, self.position = [], -1, 0
+                self.duration = 0
                 self.resume_playing = False
             self.account = {"signedIn": True, "url": config["url"], "username": config["username"]}
             self.changed_queue()
@@ -704,16 +739,25 @@ class Bridge:
 
     async def mutate(self, op, args):
         if op == "signout":
+            try:
+                self.config_path.unlink(missing_ok=True)
+            except OSError:
+                raise Error("connection-delete-failed") from None
             await self.stop()
-            self.config_path.unlink(missing_ok=True)
-            self.state_path.unlink(missing_ok=True)
             self.api = None
             self.items, self.index, self.position = [], -1, 0
+            self.duration = 0
+            self.resume_playing = False
             self.account = {"signedIn": False, "url": "", "username": ""}
             self.status = "unconfigured"
+            self.error = ""
             self.emit("account", self.account)
             self.emit("engine", self.engine())
             self.changed_queue()
+            try:
+                self.state_path.unlink(missing_ok=True)
+            except OSError:
+                raise Error("session-delete-failed") from None
             return {"done": True}
         if op == "engine.stop":
             await self.stop()
@@ -766,13 +810,6 @@ class Bridge:
                     self.publish()
                 elif action != "pause":
                     self.begin_load(self.index)
-            return {"done": True}
-        if op == "seek":
-            value = number(args.get("seconds"), 0, 864000)
-            value = min(value, self.duration) if self.duration else value
-            await self.player.command("seek", value, "absolute+exact")
-            if self.mpris:
-                self.mpris.seeked(value)
             return {"done": True}
         if op == "volume":
             value = number(args.get("level"), 0, 100)

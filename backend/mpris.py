@@ -47,10 +47,10 @@ class Mpris:
         self.available = False
         self.connection = None
         self.owner = None
-        self.state = bridge.snapshot()
         self.previous = {}
         self.thread = None
         self.stopping = False
+        self.update(bridge.snapshot())
 
     def start(self):
         try:
@@ -85,9 +85,12 @@ class Mpris:
                 self.connection.unregister_object(reg)
         Gio.bus_unown_name(self.owner)
 
-    def track_path(self):
-        ident = self.state.get("trackId")
-        return PATH + "/track/" + hashlib.sha256(ident.encode()).hexdigest() if ident else PATH + "/TrackList/NoTrack"
+    def track_path(self, state=None):
+        s = self.state if state is None else state
+        ident = s.get("trackId")
+        if not ident:
+            return PATH + "/TrackList/NoTrack"
+        return PATH + "/track/" + hashlib.sha256(ident.encode()).hexdigest() + "_" + str(s["epoch"])
 
     def properties(self, interface):
         V = self.GLib.Variant
@@ -95,7 +98,7 @@ class Mpris:
             return {"CanQuit": V("b", True), "CanRaise": V("b", False), "HasTrackList": V("b", False),
                     "Identity": V("s", "Wax Player"), "SupportedUriSchemes": V("as", []), "SupportedMimeTypes": V("as", [])}
         s = self.state
-        metadata = {"mpris:trackid": V("o", self.track_path())}
+        metadata = {"mpris:trackid": V("o", self.track_path(s))}
         if s.get("trackId"):
             metadata.update({"xesam:title": V("s", s.get("title", "")),
                              "xesam:artist": V("as", [a["name"] for a in s.get("artists", [])]),
@@ -107,7 +110,8 @@ class Mpris:
                "Metadata": V("a{sv}", metadata), "Volume": V("d", s.get("volume", 0) / 100),
                "Position": V("x", int(s.get("position", 0) * 1e6)),
                "Rate": V("d", 1.0), "MinimumRate": V("d", 1.0), "MaximumRate": V("d", 1.0), "CanControl": V("b", True)}
-        out.update({key: V("b", bool(s.get("trackId"))) for key in ("CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek")})
+        for key in ("CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"):
+            out[key] = V("b", s[key])
         return out
 
     def get_property(self, connection, sender, path, interface, name):
@@ -127,6 +131,7 @@ class Mpris:
 
     def method(self, connection, sender, path, interface, name, parameters, invocation):
         values = parameters.unpack()
+        state = self.state
         actions = {"Next": "next", "Previous": "previous", "Play": "play", "Pause": "pause", "PlayPause": "toggle", "Stop": "stop"}
         if name in actions:
             self.submit("transport", {"action": actions[name]}, invocation)
@@ -138,8 +143,9 @@ class Mpris:
                 self.submit("transport", {"action": "next"}, invocation)
             else:
                 self.submit("seek", {"seconds": pos}, invocation)
-        elif name == "SetPosition" and values[0] == self.track_path() and 0 <= values[1] / 1e6 <= self.state.get("duration", 0):
-            self.submit("seek", {"seconds": values[1] / 1e6}, invocation)
+        elif (name == "SetPosition" and state["CanSeek"] and values[0] == self.track_path(state)
+              and 0 <= values[1] / 1e6 <= state.get("duration", 0)):
+            self.submit("seek", {"seconds": values[1] / 1e6, "epoch": state["epoch"]}, invocation)
         else:
             invocation.return_value(None)
 
@@ -154,7 +160,11 @@ class Mpris:
         return True
 
     def update(self, state):
-        self.state = state
+        bridge = self.bridge
+        queued = bridge.status == "ready" and bool(bridge.items)
+        active = queued and (bridge.loaded or bridge.load_task is not None)
+        self.state = dict(state, epoch=bridge.epoch, CanPlay=queued, CanPause=active, CanSeek=active,
+                          CanGoPrevious=queued, CanGoNext=queued and (bridge.index + 1 < len(bridge.items) or bridge.repeat == "ALL"))
         if not self.available:
             return
         def emit():

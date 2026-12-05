@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.5 — Queue navigation and session restore
+
+- Stop the previous track while loading artwork for a queue jump. A seek made during loading applies to the selected track.
+- Preserve the session’s playback setting across repeated engine stops and restarts.
+- Keep the active connection and playback when Wax cannot save new connection settings.
+- Report the stopped state correctly in `wax status`.
+- Desktop controls reflect the available queue actions. A seek for an earlier occurrence of a song leaves the current occurrence alone.
+- Finish signing out when the saved queue cannot be deleted and report the cleanup error.
+
 ## 2.3.4 — Playback state at track and player boundaries
 
 - Keep the next or repeated track paused when Pause coincides with the end of a track.
