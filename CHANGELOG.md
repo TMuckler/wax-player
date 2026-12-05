@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.4 — Playback state at track and player boundaries
+
+- Keep the next or repeated track paused when Pause coincides with the end of a track.
+- Show Stopped and clear buffering immediately when mpv exits during a pending load.
+
 ## 2.3.3 — Playback, network and upgrade fixes
 
 - Pause and Stop supersede an artist selection while its albums are loading. Artwork cache failures allow playback to continue without an image.

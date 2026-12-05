@@ -477,6 +477,72 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.index, 0)
         self.assertTrue(self.bridge.loaded)
 
+    async def test_pause_at_eof_survives_advance_and_repeat(self):
+        self.server.audio = wav_data(0.7)
+        eof = asyncio.Event()
+        bridge = self.bridge
+
+        def observe(message):
+            bridge.player_event(message)
+            if message.get("event") == "end-file" and message.get("reason") == "eof":
+                eof.set()
+
+        bridge.player.on_event = observe
+        for repeat, action, next_index in (("NONE", "pause", 1), ("ONE", "toggle", 0)):
+            with self.subTest(repeat=repeat, action=action):
+                await bridge.dispatch("repeat", {"mode": repeat})
+                await bridge.dispatch("play", {"playlistId": "album:al1"})
+                epoch = bridge.epoch
+                eof.clear()
+                async with bridge.lock:
+                    pause = asyncio.create_task(bridge.dispatch("transport", {"action": action}))
+                    # Queue the control first, then let a real EOF arrive before it runs.
+                    await asyncio.sleep(0)
+                    await asyncio.wait_for(eof.wait(), 4)
+                await pause
+                await self.until(lambda: bridge.epoch > epoch and bridge.loaded)
+                self.assertEqual(bridge.index, next_index)
+                self.assertTrue(await bridge.player.command("get_property", "pause"))
+                self.assertEqual(bridge.snapshot()["playbackStatus"], "Paused")
+                await bridge.dispatch("transport", {"action": "play"})
+                self.assertFalse(await bridge.player.command("get_property", "pause"))
+
+    async def test_player_exit_stops_pending_artwork_load(self):
+        bridge = self.bridge
+        await bridge.dispatch("play", {"playlistId": "album:al1"})
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_cover(ident):
+            entered.set()
+            await release.wait()
+            return ""
+
+        bridge.items[1]["thumb"] = ""
+        bridge.api.cover = delayed_cover
+        jump = asyncio.create_task(bridge.dispatch("queue.jump", {"index": 1}))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            old_writer = bridge.player.writer
+            bridge.player.process.terminate()
+            await self.until(lambda: bridge.status == "stopped")
+            state = await bridge.dispatch("state", {})
+            self.assertEqual(state["player"]["playbackStatus"], "Stopped")
+            self.assertFalse(state["player"]["buffering"])
+            self.assertEqual(bridge.error, "player-closed")
+            self.assertTrue(old_writer.is_closing())
+            with self.assertRaisesRegex(Error, "player-closed"):
+                await asyncio.wait_for(jump, 1)
+            self.assertFalse(json.loads(bridge.state_path.read_text())["playing"])
+        finally:
+            release.set()
+            await asyncio.gather(jump, return_exceptions=True)
+        await bridge.dispatch("engine.start", {})
+        self.assertEqual(bridge.snapshot()["playbackStatus"], "Paused")
+        self.assertTrue(await bridge.player.command("get_property", "pause"))
+        await bridge.dispatch("transport", {"action": "play"})
+        await self.until(lambda: bridge.position > 0.1)
+        self.assertEqual(bridge.index, 1)
+
     async def test_session_restore_and_credentials_permissions(self):
         await self.bridge.dispatch("play", {"playlistId": "playlist:pl1"})
         await self.bridge.dispatch("queue.jump", {"index": 1})

@@ -72,7 +72,8 @@ class Bridge:
         self.buffering = False
         self.loaded = False
         self.load_task = None
-        self.load_paused = False
+        # mpv can become idle at EOF before the next queue decision runs.
+        self.requested_pause = False
         self.queue_version = 0
         self.epoch = 0
         self.eq = {"bands": [0] * 10, "preamp": 0, "loudness": False}
@@ -143,7 +144,7 @@ class Bridge:
 
     @property
     def wants_playback(self):
-        return not self.load_paused if self.load_task else self.playing
+        return not self.requested_pause if self.load_task else self.playing
 
     def snapshot(self):
         playing = self.wants_playback
@@ -237,17 +238,21 @@ class Bridge:
             if event.get("reason") == "eof" and self.loaded:
                 self.spawn(self.finished(self.epoch))
             elif event.get("reason") == "error" and self.loaded:
-                self.playing = False
-                self.loaded = False
+                self.playing = self.loaded = self.buffering = False
                 self.error = "playback-error"
                 self.emit("engine", self.engine())
                 self.publish()
         elif event["event"] == "disconnected":
-            self.playing = False
-            self.loaded = False
+            self.engine_generation += 1
+            self.epoch += 1
+            self.cancel_load("player-closed")
+            if self.selection_task is not None:
+                self.selection_task.cancel("player-closed")
+            self.playing = self.loaded = self.buffering = self.resume_playing = False
             self.status = "stopped"
             self.want_running = False
             self.error = "player-closed"
+            self.save()
             self.emit("engine", self.engine())
             self.publish()
 
@@ -262,7 +267,7 @@ class Bridge:
                 if epoch != self.epoch or not self.loaded:
                     return
                 if self.repeat == "ONE":
-                    self.begin_load(self.index)
+                    self.begin_load(self.index, paused=self.requested_pause)
                 else:
                     await self.advance(1, eof=True)
         except Error as e:
@@ -286,10 +291,10 @@ class Bridge:
     async def wait_playback_task(self, task):
         try:
             return await task
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as e:
             if asyncio.current_task().cancelling():
                 raise
-            raise Error("superseded") from None
+            raise Error("player-closed" if e.args == ("player-closed",) else "superseded") from None
 
     async def start(self, restart=False):
         async with self.lock:
@@ -375,9 +380,9 @@ class Bridge:
         except (OSError, ValueError):
             track["thumb"] = ""
 
-    def cancel_load(self):
+    def cancel_load(self, reason="superseded"):
         if self.load_task is not None:
-            self.load_task.cancel()
+            self.load_task.cancel(reason)
             self.load_task = None
 
     def begin_load(self, index, paused=False, position=0, *, cover_checked=False):
@@ -394,7 +399,7 @@ class Bridge:
         self.listened = 0
         self.scrobbled = False
         self.listen_at = time.monotonic()
-        self.load_paused = paused
+        self.requested_pause = paused
         self.buffering = True
         self.load_task = self.spawn(self.open_stream(self.api, self.current, position, cover_checked))
         self.changed_queue()
@@ -409,7 +414,7 @@ class Bridge:
             if not cover_checked:
                 await self.ensure_cover(api, track)
                 self.check_current_load()
-            await self.player.command("set_property", "pause", self.load_paused)
+            await self.player.command("set_property", "pause", self.requested_pause)
             self.check_current_load()
             # Per-file start option avoids racing a seek against file-loaded.
             await self.player.load(api.url("stream", id=track["trackId"]), position)
@@ -432,7 +437,7 @@ class Bridge:
                 self.load_task = None
         self.loaded = True
         self.buffering = False
-        self.playing = not self.load_paused
+        self.playing = not self.requested_pause
         self.error = ""
         self.changed_queue()
         self.spawn(self.scrobble(api, track["trackId"], False))
@@ -456,7 +461,7 @@ class Bridge:
                 self.save()
                 self.publish()
                 return
-        self.begin_load(index, paused=not self.wants_playback and not eof)
+        self.begin_load(index, paused=self.requested_pause if eof else not self.wants_playback)
 
     async def apply_eq(self, args):
         bands = args.get("bands")
@@ -752,20 +757,15 @@ class Bridge:
             elif action in ("next", "previous"):
                 await self.advance(1 if action == "next" else -1)
             elif self.current:
-                paused = action == "pause" or (action == "toggle" and self.wants_playback)
-                if self.load_task:
-                    self.load_paused = paused
+                if self.loaded or self.load_task:
+                    paused = action == "pause" or (action == "toggle" and not self.requested_pause)
+                    self.requested_pause = paused
                     await self.player.command("set_property", "pause", paused)
+                    self.playing = self.loaded and not paused
                     self.save()
                     self.publish()
-                elif not self.loaded:
-                    if not paused:
-                        self.begin_load(self.index)
-                else:
-                    await self.player.command("set_property", "pause", paused)
-                    self.playing = not paused
-                    self.save()
-                    self.publish()
+                elif action != "pause":
+                    self.begin_load(self.index)
             return {"done": True}
         if op == "seek":
             value = number(args.get("seconds"), 0, 864000)

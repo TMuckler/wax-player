@@ -22,8 +22,10 @@ class Player:
         self.entry_id = None
 
     async def start(self, *, direct_http=False):
-        if self.process and self.process.returncode is None:
-            return
+        if self.process is not None:
+            if self.process.returncode is None and self.reader_task and not self.reader_task.done():
+                return
+            await self.stop()
         self.closing = False
         # mpv/FFmpeg fetch the stream independently of the API client.
         env = None
@@ -75,6 +77,8 @@ class Player:
             self.pending.clear()
             if self.loading is not None:
                 self.loading.put_nowait((None, "player-closed"))
+            if self.writer:
+                self.writer.close()
             if not self.closing:
                 self.on_event({"event": "disconnected"})
 
@@ -132,3 +136,5 @@ class Player:
         if self.reader_task:
             await self.reader_task
         self.writer = None
+        self.reader_task = None
+        self.process = None
